@@ -28,6 +28,7 @@ public partial class MainWindow : FluentWindow
     private readonly string? startupPath;
     private LiveFileWatcherService? documentWatcher;
     private LiveFileWatcherService? workspaceWatcher;
+    private LiveFileWatcherService? mediaWatcher;
     private WorkspaceEntry? workspace;
     private Document? document;
     private int documentRequest;
@@ -247,14 +248,27 @@ public partial class MainWindow : FluentWindow
     private void ServeImage(object? sender, CoreWebView2WebResourceRequestedEventArgs args)
     {
         var uri = new Uri(args.Request.Uri);
-        var relative = Uri.UnescapeDataString(uri.Query.TrimStart('?')).Replace('/', '\\');
+        var rawQuery = uri.Query.TrimStart('?');
+        var refreshSplit = rawQuery.IndexOf("&t=", StringComparison.OrdinalIgnoreCase);
+        if (refreshSplit >= 0)
+            rawQuery = rawQuery[..refreshSplit];
+        var relative = Uri.UnescapeDataString(rawQuery).Replace('/', '\\');
         if (document?.Path is { } path && uri.GetLeftPart(UriPartial.Path) == MediaUrl &&
             !System.IO.Path.IsPathRooted(relative) && relative.IndexOfAny([':', '\0']) < 0 &&
             ImageTypes.Contains(System.IO.Path.GetExtension(relative)))
         {
             try
             {
-                var source = System.IO.Path.GetFullPath(relative, System.IO.Path.GetDirectoryName(path)!);
+                var docDir = System.IO.Path.GetFullPath(System.IO.Path.GetDirectoryName(path)!);
+                var root = workspace is not null && IsWithinRoot(path, workspace.Path)
+                    ? System.IO.Path.GetFullPath(workspace.Path)
+                    : docDir;
+                var source = System.IO.Path.GetFullPath(relative, docDir);
+                if (!IsWithinRoot(source, root))
+                {
+                    args.Response = Canvas.CoreWebView2.Environment.CreateWebResourceResponse(Stream.Null, 403, "Forbidden", "");
+                    return;
+                }
                 var contentType = System.IO.Path.GetExtension(source).ToLowerInvariant() switch
                 {
                     ".svg" => "image/svg+xml",
@@ -272,6 +286,16 @@ public partial class MainWindow : FluentWindow
             }
         }
         args.Response = Canvas.CoreWebView2.Environment.CreateWebResourceResponse(Stream.Null, 404, "Not Found", "");
+    }
+
+    private static bool IsWithinRoot(string targetPath, string rootPath)
+    {
+        var normalizedTarget = System.IO.Path.GetFullPath(targetPath)
+            .TrimEnd(System.IO.Path.DirectorySeparatorChar, System.IO.Path.AltDirectorySeparatorChar);
+        var normalizedRoot = System.IO.Path.GetFullPath(rootPath)
+            .TrimEnd(System.IO.Path.DirectorySeparatorChar, System.IO.Path.AltDirectorySeparatorChar);
+        return StringComparer.OrdinalIgnoreCase.Equals(normalizedTarget, normalizedRoot) ||
+            normalizedTarget.StartsWith(normalizedRoot + System.IO.Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
     }
 
     private async Task Import(string path)
@@ -304,6 +328,7 @@ public partial class MainWindow : FluentWindow
             documentWatcher = example ? null : new LiveFileWatcherService(
                 System.IO.Path.GetDirectoryName(path)!, System.IO.Path.GetFileName(path), false,
                 NotifyFilters.LastWrite | NotifyFilters.FileName | NotifyFilters.Size, async () => await ReloadDocument(path));
+            UpdateMediaWatcher(example ? null : path);
             document = new Document(path, example ? "Folio 排版样张" : System.IO.Path.GetFileName(path),
                 text, File.GetLastWriteTimeUtc(path), example,
                 !example && WorkspaceTreeService.IsLatex(path) ? "latex" : "markdown");
@@ -414,12 +439,38 @@ public partial class MainWindow : FluentWindow
             }
             workspace = entries;
             RenderWorkspace();
+            if (!refresh && document is { IsExample: false, Path: { } docPath })
+                UpdateMediaWatcher(docPath);
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException)
         {
             if (request == workspaceRequest && !refresh)
                 ShowError($"无法打开文件夹：{error.Message}");
         }
+    }
+
+    private void UpdateMediaWatcher(string? documentPath)
+    {
+        mediaWatcher?.Dispose();
+        mediaWatcher = null;
+        if (string.IsNullOrEmpty(documentPath))
+            return;
+
+        var docDir = System.IO.Path.GetDirectoryName(documentPath)!;
+        var watchRoot = workspace is not null && IsWithinRoot(documentPath, workspace.Path)
+            ? workspace.Path
+            : docDir;
+        if (!Directory.Exists(watchRoot))
+            return;
+
+        mediaWatcher = new LiveFileWatcherService(
+            watchRoot, "*.*", true,
+            NotifyFilters.LastWrite | NotifyFilters.FileName | NotifyFilters.Size,
+            () =>
+            {
+                if (document?.Path == documentPath)
+                    Send(new { type = "refreshMedia", tick = DateTime.UtcNow.Ticks });
+            });
     }
 
     private void RenderWorkspace()
@@ -493,6 +544,8 @@ public partial class MainWindow : FluentWindow
         workspace = null;
         state.Workspace = null;
         WorkspaceFilter.Text = "";
+        if (document is { IsExample: false, Path: { } docPath })
+            UpdateMediaWatcher(docPath);
         RenderWorkspace();
         SaveState();
     }
@@ -504,6 +557,8 @@ public partial class MainWindow : FluentWindow
         documentReloadPending = false;
         documentWatcher?.Dispose();
         documentWatcher = null;
+        mediaWatcher?.Dispose();
+        mediaWatcher = null;
         document = null;
         DocumentName.Text = "";
         TitleSeparator.Visibility = Visibility.Collapsed;
@@ -612,6 +667,7 @@ public partial class MainWindow : FluentWindow
         ApplicationThemeManager.Changed -= OnThemeChanged;
         documentWatcher?.Dispose();
         workspaceWatcher?.Dispose();
+        mediaWatcher?.Dispose();
         Canvas.Dispose();
     }
 

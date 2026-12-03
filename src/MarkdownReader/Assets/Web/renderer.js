@@ -48,6 +48,11 @@ let mermaidLoader;
 let mermaidTheme;
 let mermaidCounter = 0;
 let lightboxState = { scale: 1, x: 0, y: 0 };
+let anchorSession;
+let mediaTick = "";
+let suppressScrollReset = false;
+
+const articleObserver = new ResizeObserver(() => compensateAnchor());
 
 const bridge = window.chrome.webview;
 const send = (action, fields) => bridge.postMessage({ action, ...fields });
@@ -424,6 +429,42 @@ function renderCode(block) {
   return frame;
 }
 
+function stopAnchorSession() {
+  articleObserver.disconnect();
+  anchorSession = undefined;
+}
+
+function compensateAnchor() {
+  if (!anchorSession || !anchorSession.element.isConnected) {
+    if (anchorSession) stopAnchorSession();
+    return;
+  }
+  const delta = anchorSession.element.getBoundingClientRect().top - anchorSession.top;
+  if (Math.abs(delta) < 0.5) return;
+  suppressScrollReset = true;
+  manuscript.scrollTop += delta;
+  requestAnimationFrame(() => { suppressScrollReset = false; });
+}
+
+function beginAnchorSession(element, top) {
+  stopAnchorSession();
+  if (!element || !element.isConnected || typeof top !== "number") return;
+  anchorSession = { element, top };
+  articleObserver.observe(article);
+  for (const img of article.querySelectorAll("img")) {
+    if (!img.complete) img.addEventListener("load", compensateAnchor, { once: true });
+  }
+}
+
+function refreshMedia(tick) {
+  mediaTick = String(tick ?? Date.now());
+  for (const img of article.querySelectorAll("img")) {
+    if (!img.dataset.baseSrc) continue;
+    if (anchorSession) img.addEventListener("load", compensateAnchor, { once: true });
+    img.src = `${img.dataset.baseSrc}&t=${encodeURIComponent(mediaTick)}`;
+  }
+}
+
 function renderNode(node, definitions) {
   const render = child => renderNode(child, definitions);
   const wrap = (tag, children = node.children) => {
@@ -520,7 +561,9 @@ function renderNode(node, definitions) {
         try { relative = decodeURIComponent(relative); } catch (error) {
           if (!(error instanceof URIError)) throw error;
         }
-        target.src = `https://media.folio.local/image?${encodeURIComponent(relative)}`;
+        const baseSrc = `https://media.folio.local/image?${encodeURIComponent(relative)}`;
+        target.dataset.baseSrc = baseSrc;
+        target.src = mediaTick ? `${baseSrc}&t=${encodeURIComponent(mediaTick)}` : baseSrc;
       }
       return target;
     }
@@ -546,6 +589,7 @@ function scheduleProgressSave() {
 
 function renderDocument(incoming, live, savedProgress) {
   live = live && activeDocument?.path === incoming.path;
+  stopAnchorSession();
   if (!live) saveReadingProgress();
   activeDocument = incoming;
   welcome.hidden = true;
@@ -652,6 +696,7 @@ function renderDocument(incoming, live, savedProgress) {
       : anchorIndex;
     const restored = anchor.isConnected ? anchor : next[Math.min(fallback, next.length - 1)].element;
     manuscript.scrollTop += restored.getBoundingClientRect().top - anchorOffset;
+    beginAnchorSession(restored, anchorOffset);
   }
   blocks = next;
   refreshActiveHeading();
@@ -700,6 +745,7 @@ function refreshActiveHeading() {
 }
 
 manuscript.addEventListener("scroll", () => {
+  if (!suppressScrollReset && anchorSession) stopAnchorSession();
   if (scrollFrame) return;
   scrollFrame = requestAnimationFrame(() => {
     scrollFrame = undefined;
@@ -1072,7 +1118,9 @@ bridge.addEventListener("message", event => {
     case "panel": showPanel(message.panel); break;
     case "error": showNotice(message.message); break;
     case "document": renderDocument(message.document, message.live, message.progress); break;
+    case "refreshMedia": refreshMedia(message.tick); break;
     case "home":
+      stopAnchorSession();
       saveReadingProgress();
       activeDocument = undefined;
       blocks = [];
