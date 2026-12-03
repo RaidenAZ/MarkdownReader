@@ -360,7 +360,7 @@ public partial class MainWindow : FluentWindow
             documentWatcher?.Dispose();
             documentWatcher = example ? null : new LiveFileWatcherService(
                 System.IO.Path.GetDirectoryName(path)!, System.IO.Path.GetFileName(path), false,
-                NotifyFilters.LastWrite | NotifyFilters.FileName | NotifyFilters.Size, async () => await ReloadDocument(path));
+                NotifyFilters.LastWrite | NotifyFilters.FileName | NotifyFilters.Size, async () => await ReloadDocument(path, request));
             UpdateMediaWatcher(example ? null : path);
             document = new Document(path, example ? "Folio 排版样张" : System.IO.Path.GetFileName(path),
                 text, File.GetLastWriteTimeUtc(path), example,
@@ -400,10 +400,9 @@ public partial class MainWindow : FluentWindow
         }
     }
 
-    private async Task ReloadDocument(string path)
+    private async Task ReloadDocument(string path, int request)
     {
-        var request = documentRequest;
-        if (document?.Path != path)
+        if (request != documentRequest || document?.Path != path)
             return;
         if (reloadingRequest == request)
         {

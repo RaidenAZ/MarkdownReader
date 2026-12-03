@@ -57,6 +57,15 @@ function findVerbEnd(text, index) {
   return end === -1 ? -1 : end;
 }
 
+function skipLiteralEnv(text, index) {
+  const m = /^\\begin\s*\{(verbatim|lstlisting|minted)\}/.exec(text.slice(index));
+  if (!m) return -1;
+  const endRe = new RegExp(`\\\\end\\s*\\{${m[1]}\\}`, "g");
+  endRe.lastIndex = index + m[0].length;
+  const endMatch = endRe.exec(text);
+  return endMatch ? endRe.lastIndex - 1 : text.length - 1;
+}
+
 function stripComments(source) {
   const lines = source.replace(/\r\n?/g, "\n").split("\n");
   let inVerbatim = false;
@@ -163,12 +172,20 @@ function extractMeta(source) {
 function findMatchingEnd(text, envName, fromIndex) {
   const escaped = envName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   const token = new RegExp(`^\\\\(begin|end)\\s*\\{${escaped}\\}`);
+  const isLiteralEnv = envName === "verbatim" || envName === "lstlisting" || envName === "minted";
   let depth = 1;
   for (let i = fromIndex; i < text.length; i++) {
     const verbEnd = findVerbEnd(text, i);
     if (verbEnd !== -1) {
       i = verbEnd;
       continue;
+    }
+    if (!isLiteralEnv) {
+      const litEnd = skipLiteralEnv(text, i);
+      if (litEnd !== -1) {
+        i = litEnd;
+        continue;
+      }
     }
     if (text[i] !== "\\") continue;
     if (text[i + 1] === "\\") {
@@ -445,7 +462,7 @@ function parseInline(input, macros, depth = 0) {
   return nodes.length ? nodes : [textNode("")];
 }
 
-function parseList(body, ordered, macros, theoremLabels) {
+function parseList(body, ordered, macros, theoremLabels, rawSource = "") {
   const parts = [];
   let envDepth = 0;
   let itemStart = -1;
@@ -453,6 +470,11 @@ function parseList(body, ordered, macros, theoremLabels) {
     const verbEnd = findVerbEnd(body, i);
     if (verbEnd !== -1) {
       i = verbEnd;
+      continue;
+    }
+    const litEnd = skipLiteralEnv(body, i);
+    if (litEnd !== -1) {
+      i = litEnd;
       continue;
     }
     if (body[i] !== "\\") continue;
@@ -485,7 +507,7 @@ function parseList(body, ordered, macros, theoremLabels) {
       let text = raw.trim();
       const opt = readGroup(text, 0, "[", "]");
       if (opt) text = `\\textbf{${opt.content}} ${text.slice(opt.end).trim()}`;
-      const children = parseBlocks(text, macros, theoremLabels);
+      const children = parseBlocks(text, macros, theoremLabels, rawSource);
       return {
         type: "listItem",
         children: children.length ? children : [{ type: "paragraph", children: [textNode("")] }]
@@ -515,7 +537,9 @@ function findRawSlice(rawSource, cleanedSnippet) {
   if (!rawSource) return cleanedSnippet.trim();
   const firstLine = cleanedSnippet.split("\n")[0].trim();
   if (!firstLine) return cleanedSnippet.trim();
-  const idx = rawSource.lastIndexOf(firstLine);
+  const escaped = firstLine.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const matches = [...rawSource.matchAll(new RegExp(`^[ \\t]*${escaped}`, "gm"))];
+  const idx = matches.length ? matches[matches.length - 1].index : -1;
   return idx !== -1 ? rawSource.slice(idx).trim() : cleanedSnippet.trim();
 }
 
@@ -647,9 +671,9 @@ function parseBlocks(body, macros, theoremLabels, rawSource = "") {
               : `\\begin{${katexEnv}*} ${cleanedMath} \\end{${katexEnv}*}`;
           blocks.push({ type: "math", value: wrapped });
         } else if (env === "subequations" || env === "widetext" || env === "ruledtabular" || env === "em") {
-          blocks.push(...parseBlocks(envBody.trim(), macros, theoremLabels));
+          blocks.push(...parseBlocks(envBody.trim(), macros, theoremLabels, rawSource));
         } else if (env === "verse") {
-          blocks.push({ type: "blockquote", children: parseBlocks(envBody.trim(), macros, theoremLabels) });
+          blocks.push({ type: "blockquote", children: parseBlocks(envBody.trim(), macros, theoremLabels, rawSource) });
         } else if (env === "thebibliography") {
           const widthArg = readGroup(envBody, skipSpaces(envBody, 0));
           const bibBody = widthArg ? envBody.slice(widthArg.end) : envBody;
@@ -666,7 +690,7 @@ function parseBlocks(body, macros, theoremLabels, rawSource = "") {
           blocks.push({ type: "heading", depth: 2, children: [textNode("References")] });
           if (items.length) blocks.push({ type: "list", ordered: false, children: items });
         } else if (env === "itemize" || env === "enumerate" || env === "description") {
-          blocks.push(parseList(envBody, env === "enumerate", macros, theoremLabels));
+          blocks.push(parseList(envBody, env === "enumerate", macros, theoremLabels, rawSource));
         } else if (env === "verbatim" || env === "lstlisting" || env === "minted") {
           let codeLang = "latex";
           if (env === "minted") {
@@ -681,7 +705,7 @@ function parseBlocks(body, macros, theoremLabels, rawSource = "") {
           }
           blocks.push({ type: "code", lang: codeLang, value: envBody.replace(/^\n|\n$/g, "") });
         } else if (env === "quote" || env === "quotation") {
-          blocks.push({ type: "blockquote", children: parseBlocks(envBody.trim(), macros, theoremLabels) });
+          blocks.push({ type: "blockquote", children: parseBlocks(envBody.trim(), macros, theoremLabels, rawSource) });
         } else if (env === "tabular") {
           const colSpec = readGroup(envBody, skipSpaces(envBody, 0));
           blocks.push(parseTabular(colSpec ? envBody.slice(colSpec.end) : envBody, macros));
@@ -695,12 +719,12 @@ function parseBlocks(body, macros, theoremLabels, rawSource = "") {
               envBody = envBody.slice(0, captionMatch.index) + envBody.slice(capGrp.end);
             }
           }
-          blocks.push(...parseBlocks(envBody.trim(), macros, theoremLabels));
+          blocks.push(...parseBlocks(envBody.trim(), macros, theoremLabels, rawSource));
           if (caption) blocks.push({ type: "blockquote", children: [{ type: "paragraph", children: parseInline(`\\textbf{图/表注：} ${caption}`, macros) }] });
         } else if (theoremLabels[env.toLowerCase()]) {
           const label = theoremLabels[env.toLowerCase()];
           const heading = optTitle ? `${label}（${optTitle}）` : label;
-          const inner = parseBlocks(envBody.trim(), macros, theoremLabels);
+          const inner = parseBlocks(envBody.trim(), macros, theoremLabels, rawSource);
           blocks.push({
             type: "blockquote",
             children: [{ type: "paragraph", children: [{ type: "strong", children: parseInline(heading, macros) }] }, ...inner]
@@ -718,6 +742,15 @@ function parseBlocks(body, macros, theoremLabels, rawSource = "") {
     for (let k = i; k < end; k++) {
       const verbEnd = findVerbEnd(body, k);
       if (verbEnd !== -1) { k = verbEnd; continue; }
+      if (body[k] === "$" && body[k + 1] !== "$") {
+        let mEnd = k + 1;
+        while (mEnd < body.length && !(body[mEnd] === "$" && body[mEnd - 1] !== "\\")) mEnd++;
+        if (mEnd < body.length) { k = mEnd; continue; }
+      }
+      if (body.startsWith("\\(", k)) {
+        const mEnd = body.indexOf("\\)", k + 2);
+        if (mEnd !== -1) { k = mEnd + 1; continue; }
+      }
       if (body[k] === "\\" && body[k + 1] === "\\") { k++; continue; }
       if (body[k] === "\\" && /^\\begin\s*\{[^}]+\}/.test(body.slice(k, end))) {
         inlineEnv = k;

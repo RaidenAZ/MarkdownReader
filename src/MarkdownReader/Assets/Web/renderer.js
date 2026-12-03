@@ -436,9 +436,10 @@ function stopAnchorSession() {
 }
 
 function setManuscriptScrollTop(nextTop) {
-  if (Math.abs(manuscript.scrollTop - nextTop) < 0.5) return;
-  scrollEpoch++;
+  const previous = manuscript.scrollTop;
+  if (Math.abs(previous - nextTop) < 0.5) return;
   manuscript.scrollTop = nextTop;
+  if (Math.abs(manuscript.scrollTop - previous) >= 0.5) scrollEpoch++;
 }
 
 function captureViewportAnchor() {
@@ -471,13 +472,18 @@ function beginAnchorSession(element, top) {
 }
 
 function normalizeMediaPath(url) {
-  return url.replace(/\\/g, "/").replace(/^\.\//, "");
+  const parts = [];
+  for (const segment of url.replace(/\\/g, "/").split("/")) {
+    if (!segment || segment === ".") continue;
+    if (segment === ".." && parts.length && parts[parts.length - 1] !== "..") parts.pop();
+    else parts.push(segment);
+  }
+  return parts.join("/");
 }
 
 function refreshMedia(tick, paths) {
-  const targets = Array.isArray(paths)
-    ? new Set(paths.map(p => normalizeMediaPath(p).toLowerCase()))
-    : null;
+  if (paths !== null && !Array.isArray(paths)) return;
+  const targets = paths === null ? null : new Set(paths.map(p => normalizeMediaPath(p).toLowerCase()));
   const matched = [...article.querySelectorAll("img")].filter(img =>
     img.dataset.baseSrc && (!targets || targets.has((img.dataset.mediaPath || "").toLowerCase()))
   );
@@ -617,6 +623,23 @@ function scheduleProgressSave() {
   progressTimer = setTimeout(saveReadingProgress, 500);
 }
 
+function extractBlockText(node) {
+  if (!node) return "";
+  if (typeof node.value === "string") return node.value;
+  return Array.isArray(node.children) ? node.children.map(extractBlockText).join(" ") : "";
+}
+
+function textSimilarity(a, b) {
+  if (!a || !b) return 0;
+  if (a === b) return 1;
+  const tokensA = new Set(a.toLowerCase().split(/\s+/).filter(Boolean));
+  const tokensB = new Set(b.toLowerCase().split(/\s+/).filter(Boolean));
+  if (!tokensA.size || !tokensB.size) return 0;
+  let shared = 0;
+  for (const token of tokensA) if (tokensB.has(token)) shared++;
+  return shared / Math.max(tokensA.size, tokensB.size);
+}
+
 function renderDocument(incoming, live, savedProgress) {
   live = live && activeDocument?.path === incoming.path;
   stopAnchorSession();
@@ -674,6 +697,8 @@ function renderDocument(incoming, live, savedProgress) {
   const anchor = blocks[anchorIndex]?.element;
   const anchorOffset = anchor?.getBoundingClientRect().top;
   const anchorLine = blocks[anchorIndex]?.line;
+  const anchorNode = blocks[anchorIndex]?.node;
+  const anchorText = extractBlockText(anchorNode).trim();
 
   if (live) {
     let prefix = 0;
@@ -730,12 +755,15 @@ function renderDocument(incoming, live, savedProgress) {
       const rangeEnd = afterAnchor ? next.findIndex(block => block.element === afterAnchor.element) : next.length;
       if (typeof anchorLine === "number" && rangeStart < rangeEnd) {
         let bestIdx = rangeStart;
-        let bestDist = Infinity;
+        let bestScore = -Infinity;
         for (let k = rangeStart; k < rangeEnd; k++) {
-          if (typeof next[k].line !== "number") continue;
-          const dist = Math.abs(next[k].line - anchorLine);
-          if (dist < bestDist) {
-            bestDist = dist;
+          const candidate = next[k];
+          const lineDist = typeof candidate.line === "number" ? Math.abs(candidate.line - anchorLine) : 1000;
+          const sameType = candidate.node.type === anchorNode?.type ? 2 : 0;
+          const similarity = anchorText ? textSimilarity(anchorText, extractBlockText(candidate.node).trim()) * 10 : 0;
+          const score = sameType + similarity - lineDist * 0.01;
+          if (score > bestScore) {
+            bestScore = score;
             bestIdx = k;
           }
         }
