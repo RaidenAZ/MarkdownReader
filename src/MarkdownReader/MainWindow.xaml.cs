@@ -7,6 +7,8 @@ using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Markup;
 using System.Windows.Media;
+using System.Windows.Media.Animation;
+using System.Windows.Threading;
 using Microsoft.Web.WebView2.Core;
 using Microsoft.Win32;
 using MarkdownReader.Services;
@@ -28,12 +30,19 @@ public partial class MainWindow : FluentWindow
     private readonly string? startupPath;
     private LiveFileWatcherService? documentWatcher;
     private LiveFileWatcherService? workspaceWatcher;
+    private LiveFileWatcherService? mediaWatcher;
     private WorkspaceEntry? workspace;
     private Document? document;
     private int documentRequest;
+    private int reloadingRequest;
     private int workspaceRequest;
     private bool canvasReady;
     private bool followsSystem;
+    private bool documentReloadPending;
+    private DispatcherTimer? hoverTimer;
+    private SidebarHover? sidebarHover;
+
+    private sealed record SidebarHover(FrameworkElement Row, TextBlock Label, string Path, bool IsFile);
 
     private sealed record Document(string? Path, string Name, string Text, DateTime Updated, bool IsExample, string Format = "markdown");
     private sealed record RecentDocument(string Path, bool IsActive)
@@ -126,6 +135,12 @@ public partial class MainWindow : FluentWindow
         SheetContainer.BorderBrush = new SolidColorBrush(dark
             ? Color.FromArgb(36, 255, 255, 255)
             : Color.FromArgb(22, 15, 23, 42));
+        HoverCardBorder.Background = new SolidColorBrush(dark
+            ? Color.FromRgb(32, 34, 40)
+            : Color.FromRgb(253, 253, 254));
+        HoverCardBorder.BorderBrush = new SolidColorBrush(dark
+            ? Color.FromArgb(42, 255, 255, 255)
+            : Color.FromArgb(26, 15, 23, 42));
         SendSettings();
     }
 
@@ -245,14 +260,25 @@ public partial class MainWindow : FluentWindow
     private void ServeImage(object? sender, CoreWebView2WebResourceRequestedEventArgs args)
     {
         var uri = new Uri(args.Request.Uri);
-        var relative = Uri.UnescapeDataString(uri.Query.TrimStart('?')).Replace('/', '\\');
+        var rawQuery = uri.Query.TrimStart('?');
+        var refreshSplit = rawQuery.IndexOf("&t=", StringComparison.OrdinalIgnoreCase);
+        if (refreshSplit >= 0)
+            rawQuery = rawQuery[..refreshSplit];
+        var relative = Uri.UnescapeDataString(rawQuery).Replace('/', '\\');
         if (document?.Path is { } path && uri.GetLeftPart(UriPartial.Path) == MediaUrl &&
             !System.IO.Path.IsPathRooted(relative) && relative.IndexOfAny([':', '\0']) < 0 &&
             ImageTypes.Contains(System.IO.Path.GetExtension(relative)))
         {
             try
             {
-                var source = System.IO.Path.GetFullPath(relative, System.IO.Path.GetDirectoryName(path)!);
+                var docDir = System.IO.Path.GetFullPath(System.IO.Path.GetDirectoryName(path)!);
+                var root = GetMediaRoot(path);
+                var source = System.IO.Path.GetFullPath(relative, docDir);
+                if (!IsWithinRoot(source, root))
+                {
+                    args.Response = Canvas.CoreWebView2.Environment.CreateWebResourceResponse(Stream.Null, 403, "Forbidden", "");
+                    return;
+                }
                 var contentType = System.IO.Path.GetExtension(source).ToLowerInvariant() switch
                 {
                     ".svg" => "image/svg+xml",
@@ -270,6 +296,52 @@ public partial class MainWindow : FluentWindow
             }
         }
         args.Response = Canvas.CoreWebView2.Environment.CreateWebResourceResponse(Stream.Null, 404, "Not Found", "");
+    }
+
+    private string GetMediaRoot(string documentPath)
+    {
+        var docDir = System.IO.Path.GetFullPath(System.IO.Path.GetDirectoryName(documentPath)!);
+        return workspace is not null && IsWithinRoot(documentPath, workspace.Path)
+            ? System.IO.Path.GetFullPath(workspace.Path)
+            : docDir;
+    }
+
+    private static bool IsWithinRoot(string targetPath, string rootPath)
+    {
+        var normalizedTarget = ResolveRealPath(targetPath)
+            .TrimEnd(System.IO.Path.DirectorySeparatorChar, System.IO.Path.AltDirectorySeparatorChar);
+        var normalizedRoot = ResolveRealPath(rootPath)
+            .TrimEnd(System.IO.Path.DirectorySeparatorChar, System.IO.Path.AltDirectorySeparatorChar);
+        return StringComparer.OrdinalIgnoreCase.Equals(normalizedTarget, normalizedRoot) ||
+            normalizedTarget.StartsWith(normalizedRoot + System.IO.Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static string ResolveRealPath(string path)
+    {
+        var full = System.IO.Path.GetFullPath(path);
+        var root = System.IO.Path.GetPathRoot(full);
+        if (string.IsNullOrEmpty(root))
+            return full;
+
+        var current = root;
+        var segments = full[root.Length..].Split(
+            [System.IO.Path.DirectorySeparatorChar, System.IO.Path.AltDirectorySeparatorChar],
+            StringSplitOptions.RemoveEmptyEntries);
+        foreach (var segment in segments)
+        {
+            current = System.IO.Path.Combine(current, segment);
+            if (Directory.Exists(current))
+            {
+                if (new DirectoryInfo(current).ResolveLinkTarget(true) is { } target)
+                    current = target.FullName;
+            }
+            else if (File.Exists(current))
+            {
+                if (new FileInfo(current).ResolveLinkTarget(true) is { } target)
+                    current = target.FullName;
+            }
+        }
+        return System.IO.Path.GetFullPath(current);
     }
 
     private async Task Import(string path)
@@ -290,6 +362,7 @@ public partial class MainWindow : FluentWindow
     private async Task OpenDocument(string path, bool example = false)
     {
         var request = ++documentRequest;
+        documentReloadPending = false;
         try
         {
             var text = await LiveFileWatcherService.ReadAsync(path);
@@ -299,7 +372,8 @@ public partial class MainWindow : FluentWindow
             documentWatcher?.Dispose();
             documentWatcher = example ? null : new LiveFileWatcherService(
                 System.IO.Path.GetDirectoryName(path)!, System.IO.Path.GetFileName(path), false,
-                NotifyFilters.LastWrite | NotifyFilters.FileName | NotifyFilters.Size, async () => await ReloadDocument(path));
+                NotifyFilters.LastWrite | NotifyFilters.FileName | NotifyFilters.Size, async () => await ReloadDocument(path, request));
+            UpdateMediaWatcher(example ? null : path);
             document = new Document(path, example ? "Folio 排版样张" : System.IO.Path.GetFileName(path),
                 text, File.GetLastWriteTimeUtc(path), example,
                 !example && WorkspaceTreeService.IsLatex(path) ? "latex" : "markdown");
@@ -338,30 +412,50 @@ public partial class MainWindow : FluentWindow
         }
     }
 
-    private async Task ReloadDocument(string path)
+    private async Task ReloadDocument(string path, int request)
     {
-        var original = document;
-        if (original?.Path != path)
+        if (request != documentRequest || document?.Path != path)
             return;
+        if (reloadingRequest == request)
+        {
+            documentReloadPending = true;
+            return;
+        }
 
-        var request = documentRequest;
+        reloadingRequest = request;
         try
         {
-            var text = await LiveFileWatcherService.ReadAsync(path);
-            if (request != documentRequest || document?.Path != path)
-                return;
+            while (true)
+            {
+                documentReloadPending = false;
+                try
+                {
+                    var text = await LiveFileWatcherService.ReadAsync(path);
+                    if (request != documentRequest || document?.Path != path)
+                        return;
 
-            SetWatchStatus(true);
-            if (document.Text == text)
-                return;
+                    SetWatchStatus(true);
+                    if (document.Text != text)
+                    {
+                        document = document with { Text = text, Updated = File.GetLastWriteTimeUtc(path) };
+                        Send(new { type = "document", document, live = true });
+                    }
+                }
+                catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+                {
+                    if (request != documentRequest || document?.Path != path)
+                        return;
+                    SetWatchStatus(false, "等待文件恢复");
+                }
 
-            document = document with { Text = text, Updated = File.GetLastWriteTimeUtc(path) };
-            Send(new { type = "document", document, live = true });
+                if (!documentReloadPending)
+                    return;
+            }
         }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        finally
         {
-            if (request == documentRequest && document?.Path == path)
-                SetWatchStatus(false, "等待文件恢复");
+            if (reloadingRequest == request)
+                reloadingRequest = 0;
         }
     }
 
@@ -389,6 +483,8 @@ public partial class MainWindow : FluentWindow
             }
             workspace = entries;
             RenderWorkspace();
+            if (!refresh && document is { IsExample: false, Path: { } docPath })
+                UpdateMediaWatcher(docPath);
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException)
         {
@@ -397,8 +493,43 @@ public partial class MainWindow : FluentWindow
         }
     }
 
+    private void UpdateMediaWatcher(string? documentPath)
+    {
+        mediaWatcher?.Dispose();
+        mediaWatcher = null;
+        if (string.IsNullOrEmpty(documentPath))
+            return;
+
+        var watchRoot = GetMediaRoot(documentPath);
+        if (!Directory.Exists(watchRoot))
+            return;
+
+        var docDir = System.IO.Path.GetDirectoryName(documentPath)!;
+        mediaWatcher = new LiveFileWatcherService(
+            watchRoot, "*.*", true,
+            NotifyFilters.LastWrite | NotifyFilters.FileName | NotifyFilters.Size,
+            paths =>
+            {
+                if (document?.Path != documentPath)
+                    return;
+                if (paths is null)
+                {
+                    Send(new { type = "refreshMedia", tick = DateTime.UtcNow.Ticks, paths = (string[]?)null });
+                    return;
+                }
+                var changedImages = paths
+                    .Where(p => ImageTypes.Contains(System.IO.Path.GetExtension(p)))
+                    .Select(p => System.IO.Path.GetRelativePath(docDir, p).Replace('\\', '/'))
+                    .Distinct(StringComparer.OrdinalIgnoreCase)
+                    .ToArray();
+                if (changedImages.Length > 0)
+                    Send(new { type = "refreshMedia", tick = DateTime.UtcNow.Ticks, paths = changedImages });
+            });
+    }
+
     private void RenderWorkspace()
     {
+        HideSidebarHover();
         WorkspaceSection.Visibility = workspace is null ? Visibility.Collapsed : Visibility.Visible;
         if (workspace is null)
         {
@@ -411,7 +542,6 @@ public partial class MainWindow : FluentWindow
         var totalFiles = CountFiles(workspace);
         WorkspaceFilter.Visibility = totalFiles > 5 || WorkspaceFilter.Text.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
         var filter = WorkspaceFilter.Text.Trim();
-        var previousRoot = (WorkspaceTree.Items.Count == 0 ? null : ((TreeViewItem)WorkspaceTree.Items[0]).Tag as WorkspaceEntry)?.Path;
         var expanded = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         CollectExpanded(WorkspaceTree.Items);
         WorkspaceTree.Items.Clear();
@@ -443,9 +573,8 @@ public partial class MainWindow : FluentWindow
             {
                 Header = label,
                 Tag = entry,
-                ToolTip = entry.Path,
-                FontSize = 12.5,
-                Padding = new Thickness(4, 3, 4, 3)
+                Style = WorkspaceTree.ItemContainerStyle,
+                ContextMenu = BuildPathContextMenu(entry.Path)
             };
             foreach (var child in entry.Children)
                 if (Build(child) is { } childItem)
@@ -454,10 +583,169 @@ public partial class MainWindow : FluentWindow
             if (!entry.IsFile && item.Items.Count == 0)
                 return null;
 
-            item.IsExpanded = !entry.IsFile && (filter.Length > 0 || expanded.Contains(entry.Path) ||
-                (entry == workspace && previousRoot != entry.Path));
+            item.IsExpanded = !entry.IsFile && (filter.Length > 0 || expanded.Contains(entry.Path));
             return item;
         }
+    }
+
+    private ContextMenu BuildPathContextMenu(string path)
+    {
+        var menu = new ContextMenu();
+        var reveal = new MenuItem { Header = "在资源管理器中显示" };
+        reveal.Click += (_, _) => RevealInExplorer(path);
+        var copy = new MenuItem { Header = "复制完整路径" };
+        copy.Click += (_, _) => Clipboard.SetText(path);
+        menu.Items.Add(reveal);
+        menu.Items.Add(copy);
+        return menu;
+    }
+
+    private void RevealInExplorer(string path)
+    {
+        try
+        {
+            var winDir = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
+            var explorer = System.IO.Path.Combine(winDir, "explorer.exe");
+            var arg = File.Exists(path) ? $"/select,\"{path}\"" : $"\"{path}\"";
+            Process.Start(new ProcessStartInfo(explorer, arg) { UseShellExecute = false });
+        }
+        catch (Exception error) when (error is System.ComponentModel.Win32Exception or IOException)
+        {
+            ShowError($"无法打开资源管理器：{error.Message}");
+        }
+    }
+
+    private void OnTreeRowMouseDown(object sender, MouseButtonEventArgs args)
+    {
+        var item = (TreeViewItem)((FrameworkElement)sender).TemplatedParent;
+        if (((WorkspaceEntry)item.Tag).IsFile)
+            return;
+
+        args.Handled = true;
+        if (args.ClickCount != 1)
+            return;
+
+        HideSidebarHover();
+        item.IsExpanded = !item.IsExpanded;
+    }
+
+    private void OnTreeRowMouseEnter(object sender, MouseEventArgs args)
+    {
+        var row = (FrameworkElement)sender;
+        var item = (TreeViewItem)row.TemplatedParent;
+        var entry = (WorkspaceEntry)item.Tag;
+        var label = (TextBlock)item.Template.FindName("ItemLabel", item);
+        BeginSidebarHover(new SidebarHover(row, label, entry.Path, entry.IsFile));
+    }
+
+    private void HoverRecentRow(object sender, MouseEventArgs args)
+    {
+        var row = (Button)sender;
+        var label = (TextBlock)((Grid)((Grid)row.Content).Children[1]).Children[0];
+        BeginSidebarHover(new SidebarHover(row, label, (string)row.Tag, IsFile: true));
+    }
+
+    private void LeaveSidebarRow(object sender, MouseEventArgs args)
+    {
+        if (ReferenceEquals(sidebarHover?.Row, sender))
+            HideSidebarHover();
+    }
+
+    private void OnSidebarScroll(object sender, ScrollChangedEventArgs args)
+    {
+        if (ReferenceEquals(args.OriginalSource, sender) && args.VerticalChange != 0)
+            HideSidebarHover();
+    }
+
+    private void BeginSidebarHover(SidebarHover hover)
+    {
+        HideSidebarHover();
+        sidebarHover = hover;
+        if (hoverTimer is null)
+        {
+            hoverTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(300) };
+            hoverTimer.Tick += (_, _) =>
+            {
+                hoverTimer.Stop();
+                if (sidebarHover is not { Row.IsMouseOver: true } current)
+                    return;
+                ShowHoverCard(current);
+                if (SystemParameters.ClientAreaAnimation)
+                    StartMarquee(current.Label);
+            };
+        }
+        hoverTimer.Start();
+    }
+
+    private void HideSidebarHover()
+    {
+        hoverTimer?.Stop();
+        SidebarHoverCard.IsOpen = false;
+        if (sidebarHover is { } hover)
+            ResetMarquee(hover.Label);
+        sidebarHover = null;
+    }
+
+    private void ShowHoverCard(SidebarHover hover)
+    {
+        HoverCardTitle.Text = hover.Label.Text;
+        HoverCardFormatBadge.Visibility = hover.IsFile ? Visibility.Visible : Visibility.Collapsed;
+        if (hover.IsFile)
+        {
+            HoverCardFormat.Text = WorkspaceTreeService.IsLatex(hover.Path) ? "TeX" : "MD";
+            HoverCardTime.Text = File.Exists(hover.Path) ? $"修改于 {File.GetLastWriteTime(hover.Path):yyyy-MM-dd HH:mm}" : "文件已移除";
+        }
+        else
+        {
+            HoverCardTime.Text = "文件夹";
+        }
+
+        var folder = System.IO.Path.GetDirectoryName(hover.Path) ?? hover.Path;
+        if (workspace is { } currentWorkspace)
+        {
+            var relative = System.IO.Path.GetRelativePath(currentWorkspace.Path, folder);
+            if (!System.IO.Path.IsPathRooted(relative) && relative != ".." && !relative.StartsWith(@"..\", StringComparison.Ordinal))
+                folder = relative == "." ? currentWorkspace.Name : $"{currentWorkspace.Name} / {relative.Replace('\\', '/')}";
+        }
+        HoverCardFolder.Text = folder;
+        SidebarHoverCard.VerticalOffset = hover.Row.TranslatePoint(new Point(0, 0), Sidebar).Y - 4;
+        SidebarHoverCard.IsOpen = true;
+    }
+
+    private static void StartMarquee(TextBlock label)
+    {
+        var viewport = (Grid)label.Parent;
+        var text = new FormattedText(label.Text, System.Globalization.CultureInfo.CurrentCulture, label.FlowDirection,
+            new Typeface(label.FontFamily, label.FontStyle, label.FontWeight, label.FontStretch),
+            label.FontSize, label.Foreground, VisualTreeHelper.GetDpi(label).PixelsPerDip);
+        var overflow = Math.Ceiling(text.WidthIncludingTrailingWhitespace) - viewport.ActualWidth;
+        if (overflow <= 1)
+            return;
+
+        label.TextTrimming = TextTrimming.None;
+        label.Margin = new Thickness(0, 0, -overflow, 0);
+        var travelTime = TimeSpan.FromSeconds(Math.Clamp(overflow / 48, 0.7, 5));
+        var pause = travelTime + TimeSpan.FromMilliseconds(650);
+        var animation = new DoubleAnimationUsingKeyFrames();
+        animation.KeyFrames.Add(new LinearDoubleKeyFrame(0, TimeSpan.Zero));
+        animation.KeyFrames.Add(new LinearDoubleKeyFrame(-overflow, travelTime));
+        animation.KeyFrames.Add(new LinearDoubleKeyFrame(-overflow, pause));
+        animation.KeyFrames.Add(new EasingDoubleKeyFrame(0, pause + TimeSpan.FromMilliseconds(300), new CubicEase()));
+        var transform = new TranslateTransform();
+        label.RenderTransform = transform;
+        animation.Completed += (_, _) =>
+        {
+            if (ReferenceEquals(label.RenderTransform, transform))
+                ResetMarquee(label);
+        };
+        transform.BeginAnimation(TranslateTransform.XProperty, animation);
+    }
+
+    private static void ResetMarquee(TextBlock label)
+    {
+        label.ClearValue(UIElement.RenderTransformProperty);
+        label.Margin = new Thickness(0);
+        label.TextTrimming = TextTrimming.CharacterEllipsis;
     }
 
     private void CloseWorkspace(object sender, RoutedEventArgs args)
@@ -468,6 +756,8 @@ public partial class MainWindow : FluentWindow
         workspace = null;
         state.Workspace = null;
         WorkspaceFilter.Text = "";
+        if (document is { IsExample: false, Path: { } docPath })
+            UpdateMediaWatcher(docPath);
         RenderWorkspace();
         SaveState();
     }
@@ -475,8 +765,11 @@ public partial class MainWindow : FluentWindow
     private void GoHome()
     {
         documentRequest++;
+        documentReloadPending = false;
         documentWatcher?.Dispose();
         documentWatcher = null;
+        mediaWatcher?.Dispose();
+        mediaWatcher = null;
         document = null;
         DocumentName.Text = "";
         TitleSeparator.Visibility = Visibility.Collapsed;
@@ -577,6 +870,7 @@ public partial class MainWindow : FluentWindow
 
     private void CloseWindow(object? sender, EventArgs args)
     {
+        HideSidebarHover();
         documentRequest++;
         workspaceRequest++;
         canvasReady = false;
@@ -585,6 +879,7 @@ public partial class MainWindow : FluentWindow
         ApplicationThemeManager.Changed -= OnThemeChanged;
         documentWatcher?.Dispose();
         workspaceWatcher?.Dispose();
+        mediaWatcher?.Dispose();
         Canvas.Dispose();
     }
 
@@ -614,6 +909,7 @@ public partial class MainWindow : FluentWindow
     }
     private void ToggleSidebar(object sender, RoutedEventArgs args)
     {
+        HideSidebarHover();
         var show = Sidebar.Visibility != Visibility.Visible;
         Sidebar.Visibility = show ? Visibility.Visible : Visibility.Collapsed;
         SheetContainer.Margin = show ? new Thickness(0, 0, 8, 8) : new Thickness(8, 0, 8, 8);
