@@ -27,10 +27,15 @@ public sealed class LiveFileWatcherService : IDisposable
         watcher.Created += Queue;
         watcher.Deleted += Queue;
         watcher.Renamed += Queue;
+        watcher.Error += QueueError;
         watcher.EnableRaisingEvents = true;
     }
 
-    private void Queue(object sender, FileSystemEventArgs args) =>
+    private void Queue(object sender, FileSystemEventArgs args) => Schedule();
+
+    private void QueueError(object sender, ErrorEventArgs args) => Schedule();
+
+    private void Schedule() =>
         debounce.Dispatcher.InvokeAsync(() =>
         {
             if (disposed)

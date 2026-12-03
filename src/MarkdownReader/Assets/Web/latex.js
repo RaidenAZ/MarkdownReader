@@ -56,6 +56,20 @@ function stripComments(source) {
       return line;
     }
     for (let i = 0; i < line.length; i++) {
+      if (line.startsWith("\\verb", i)) {
+        let bs = 0;
+        for (let k = i - 1; k >= 0 && line[k] === "\\"; k--) bs++;
+        if (bs % 2 === 0) {
+          const afterVerb = line[i + 5] === "*" ? i + 6 : i + 5;
+          if (afterVerb < line.length && !/[a-zA-Z]/.test(line[afterVerb])) {
+            const end = line.indexOf(line[afterVerb], afterVerb + 1);
+            if (end !== -1) {
+              i = end;
+              continue;
+            }
+          }
+        }
+      }
       if (line[i] === "%") {
         let bs = 0;
         for (let k = i - 1; k >= 0 && line[k] === "\\"; k--) bs++;
@@ -187,13 +201,15 @@ function parseInline(input, macros, depth = 0) {
 
   let i = 0;
   while (i < input.length) {
-    if (input.startsWith("\\verb", i) && i + 5 < input.length && !/[a-zA-Z]/.test(input[i + 5])) {
-      const delim = input[i + 5];
-      const end = input.indexOf(delim, i + 6);
-      if (end !== -1) {
-        push({ type: "inlineCode", value: input.slice(i + 6, end) });
-        i = end + 1;
-        continue;
+    if (input.startsWith("\\verb", i)) {
+      const afterVerb = input[i + 5] === "*" ? i + 6 : i + 5;
+      if (afterVerb < input.length && !/[a-zA-Z]/.test(input[afterVerb])) {
+        const end = input.indexOf(input[afterVerb], afterVerb + 1);
+        if (end !== -1) {
+          push({ type: "inlineCode", value: input.slice(afterVerb + 1, end) });
+          i = end + 1;
+          continue;
+        }
       }
     }
     if (input[i] === "$" && input[i + 1] !== "$") {
@@ -419,8 +435,36 @@ function parseInline(input, macros, depth = 0) {
   return nodes.length ? nodes : [textNode("")];
 }
 
-function parseList(body, ordered, macros) {
-  const parts = body.split(/\\item\b/).slice(1);
+function parseList(body, ordered, macros, theoremLabels) {
+  const parts = [];
+  let envDepth = 0;
+  let itemStart = -1;
+  for (let i = 0; i < body.length; i++) {
+    if (body.startsWith("\\verb", i)) {
+      const afterVerb = body[i + 5] === "*" ? i + 6 : i + 5;
+      if (afterVerb < body.length && !/[a-zA-Z]/.test(body[afterVerb])) {
+        const end = body.indexOf(body[afterVerb], afterVerb + 1);
+        if (end !== -1) { i = end; continue; }
+      }
+    }
+    if (body[i] !== "\\") continue;
+    const envMatch = /^\\(begin|end)\s*\{[^}]+\}/.exec(body.slice(i));
+    if (envMatch) {
+      envDepth += envMatch[1] === "begin" ? 1 : -1;
+      i += envMatch[0].length - 1;
+      continue;
+    }
+    if (envDepth === 0) {
+      const itemMatch = /^\\item\b/.exec(body.slice(i));
+      if (itemMatch) {
+        if (itemStart !== -1) parts.push(body.slice(itemStart, i));
+        itemStart = i + itemMatch[0].length;
+        i = itemStart - 1;
+      }
+    }
+  }
+  if (itemStart !== -1) parts.push(body.slice(itemStart));
+
   return {
     type: "list",
     ordered,
@@ -429,9 +473,10 @@ function parseList(body, ordered, macros) {
       let text = raw.trim();
       const opt = readGroup(text, 0, "[", "]");
       if (opt) text = `\\textbf{${opt.content}} ${text.slice(opt.end).trim()}`;
+      const children = parseBlocks(text, macros, theoremLabels);
       return {
         type: "listItem",
-        children: [{ type: "paragraph", children: parseInline(text.replace(/\s+/g, " "), macros) }]
+        children: children.length ? children : [{ type: "paragraph", children: [textNode("")] }]
       };
     })
   };
@@ -559,6 +604,11 @@ function parseBlocks(body, macros, theoremLabels) {
       const env = beginMatch[1].trim();
       const afterBegin = i + beginMatch[0].length;
       const endInfo = findMatchingEnd(body, env, afterBegin);
+      if (!endInfo) {
+        flushParagraph();
+        blocks.push({ type: "code", lang: "latex", value: body.slice(i).trim() });
+        break;
+      }
       if (endInfo) {
         flushParagraph();
         let envBody = body.slice(afterBegin, endInfo.bodyEnd);
@@ -597,7 +647,7 @@ function parseBlocks(body, macros, theoremLabels) {
           blocks.push({ type: "heading", depth: 2, children: [textNode("References")] });
           if (items.length) blocks.push({ type: "list", ordered: false, children: items });
         } else if (env === "itemize" || env === "enumerate" || env === "description") {
-          blocks.push(parseList(envBody, env === "enumerate", macros));
+          blocks.push(parseList(envBody, env === "enumerate", macros, theoremLabels));
         } else if (env === "verbatim" || env === "lstlisting" || env === "minted") {
           let codeLang = "latex";
           if (env === "minted") {

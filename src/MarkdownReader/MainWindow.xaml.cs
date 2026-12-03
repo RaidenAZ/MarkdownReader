@@ -34,6 +34,8 @@ public partial class MainWindow : FluentWindow
     private int workspaceRequest;
     private bool canvasReady;
     private bool followsSystem;
+    private bool documentReloading;
+    private bool documentReloadPending;
 
     private sealed record Document(string? Path, string Name, string Text, DateTime Updated, bool IsExample, string Format = "markdown");
     private sealed record RecentDocument(string Path, bool IsActive)
@@ -290,6 +292,8 @@ public partial class MainWindow : FluentWindow
     private async Task OpenDocument(string path, bool example = false)
     {
         var request = ++documentRequest;
+        documentReloading = false;
+        documentReloadPending = false;
         try
         {
             var text = await LiveFileWatcherService.ReadAsync(path);
@@ -340,28 +344,49 @@ public partial class MainWindow : FluentWindow
 
     private async Task ReloadDocument(string path)
     {
-        var original = document;
-        if (original?.Path != path)
+        if (document?.Path != path)
             return;
+        if (documentReloading)
+        {
+            documentReloadPending = true;
+            return;
+        }
 
+        documentReloading = true;
         var request = documentRequest;
         try
         {
-            var text = await LiveFileWatcherService.ReadAsync(path);
-            if (request != documentRequest || document?.Path != path)
-                return;
+            while (true)
+            {
+                documentReloadPending = false;
+                try
+                {
+                    var text = await LiveFileWatcherService.ReadAsync(path);
+                    if (request != documentRequest || document?.Path != path)
+                        return;
 
-            SetWatchStatus(true);
-            if (document.Text == text)
-                return;
+                    SetWatchStatus(true);
+                    if (document.Text != text)
+                    {
+                        document = document with { Text = text, Updated = File.GetLastWriteTimeUtc(path) };
+                        Send(new { type = "document", document, live = true });
+                    }
+                }
+                catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+                {
+                    if (request != documentRequest || document?.Path != path)
+                        return;
+                    SetWatchStatus(false, "等待文件恢复");
+                }
 
-            document = document with { Text = text, Updated = File.GetLastWriteTimeUtc(path) };
-            Send(new { type = "document", document, live = true });
+                if (!documentReloadPending)
+                    return;
+            }
         }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        finally
         {
-            if (request == documentRequest && document?.Path == path)
-                SetWatchStatus(false, "等待文件恢复");
+            if (request == documentRequest)
+                documentReloading = false;
         }
     }
 
@@ -475,6 +500,8 @@ public partial class MainWindow : FluentWindow
     private void GoHome()
     {
         documentRequest++;
+        documentReloading = false;
+        documentReloadPending = false;
         documentWatcher?.Dispose();
         documentWatcher = null;
         document = null;
