@@ -7,15 +7,25 @@ public sealed class LiveFileWatcherService : IDisposable
 {
     private readonly FileSystemWatcher watcher;
     private readonly DispatcherTimer debounce;
+    private readonly HashSet<string> pendingPaths = new(StringComparer.OrdinalIgnoreCase);
+    private bool fullResync;
     private bool disposed;
 
     public LiveFileWatcherService(string directory, string filter, bool recursive, NotifyFilters notifications, Action changed)
+        : this(directory, filter, recursive, notifications, _ => changed())
+    {
+    }
+
+    public LiveFileWatcherService(string directory, string filter, bool recursive, NotifyFilters notifications, Action<string[]?> changed)
     {
         debounce = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(120) };
         debounce.Tick += (_, _) =>
         {
             debounce.Stop();
-            changed();
+            var paths = fullResync ? null : pendingPaths.ToArray();
+            pendingPaths.Clear();
+            fullResync = false;
+            changed(paths);
         };
 
         watcher = new FileSystemWatcher(directory, filter)
@@ -31,15 +41,22 @@ public sealed class LiveFileWatcherService : IDisposable
         watcher.EnableRaisingEvents = true;
     }
 
-    private void Queue(object sender, FileSystemEventArgs args) => Schedule();
+    private void Queue(object sender, FileSystemEventArgs args) =>
+        Schedule(args is RenamedEventArgs renamed ? [renamed.OldFullPath, renamed.FullPath] : [args.FullPath]);
 
-    private void QueueError(object sender, ErrorEventArgs args) => Schedule();
+    private void QueueError(object sender, ErrorEventArgs args) => Schedule(null);
 
-    private void Schedule() =>
+    private void Schedule(string[]? paths) =>
         debounce.Dispatcher.InvokeAsync(() =>
         {
             if (disposed)
                 return;
+
+            if (paths is null)
+                fullResync = true;
+            else
+                foreach (var path in paths)
+                    pendingPaths.Add(path);
 
             debounce.Stop();
             debounce.Start();

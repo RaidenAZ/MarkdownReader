@@ -32,10 +32,10 @@ public partial class MainWindow : FluentWindow
     private WorkspaceEntry? workspace;
     private Document? document;
     private int documentRequest;
+    private int reloadingRequest;
     private int workspaceRequest;
     private bool canvasReady;
     private bool followsSystem;
-    private bool documentReloading;
     private bool documentReloadPending;
 
     private sealed record Document(string? Path, string Name, string Text, DateTime Updated, bool IsExample, string Format = "markdown");
@@ -260,9 +260,7 @@ public partial class MainWindow : FluentWindow
             try
             {
                 var docDir = System.IO.Path.GetFullPath(System.IO.Path.GetDirectoryName(path)!);
-                var root = workspace is not null && IsWithinRoot(path, workspace.Path)
-                    ? System.IO.Path.GetFullPath(workspace.Path)
-                    : docDir;
+                var root = GetMediaRoot(path);
                 var source = System.IO.Path.GetFullPath(relative, docDir);
                 if (!IsWithinRoot(source, root))
                 {
@@ -288,14 +286,50 @@ public partial class MainWindow : FluentWindow
         args.Response = Canvas.CoreWebView2.Environment.CreateWebResourceResponse(Stream.Null, 404, "Not Found", "");
     }
 
+    private string GetMediaRoot(string documentPath)
+    {
+        var docDir = System.IO.Path.GetFullPath(System.IO.Path.GetDirectoryName(documentPath)!);
+        return workspace is not null && IsWithinRoot(documentPath, workspace.Path)
+            ? System.IO.Path.GetFullPath(workspace.Path)
+            : docDir;
+    }
+
     private static bool IsWithinRoot(string targetPath, string rootPath)
     {
-        var normalizedTarget = System.IO.Path.GetFullPath(targetPath)
+        var normalizedTarget = ResolveRealPath(targetPath)
             .TrimEnd(System.IO.Path.DirectorySeparatorChar, System.IO.Path.AltDirectorySeparatorChar);
-        var normalizedRoot = System.IO.Path.GetFullPath(rootPath)
+        var normalizedRoot = ResolveRealPath(rootPath)
             .TrimEnd(System.IO.Path.DirectorySeparatorChar, System.IO.Path.AltDirectorySeparatorChar);
         return StringComparer.OrdinalIgnoreCase.Equals(normalizedTarget, normalizedRoot) ||
             normalizedTarget.StartsWith(normalizedRoot + System.IO.Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static string ResolveRealPath(string path)
+    {
+        var full = System.IO.Path.GetFullPath(path);
+        var root = System.IO.Path.GetPathRoot(full);
+        if (string.IsNullOrEmpty(root))
+            return full;
+
+        var current = root;
+        var segments = full[root.Length..].Split(
+            [System.IO.Path.DirectorySeparatorChar, System.IO.Path.AltDirectorySeparatorChar],
+            StringSplitOptions.RemoveEmptyEntries);
+        foreach (var segment in segments)
+        {
+            current = System.IO.Path.Combine(current, segment);
+            if (Directory.Exists(current))
+            {
+                if (new DirectoryInfo(current).ResolveLinkTarget(true) is { } target)
+                    current = target.FullName;
+            }
+            else if (File.Exists(current))
+            {
+                if (new FileInfo(current).ResolveLinkTarget(true) is { } target)
+                    current = target.FullName;
+            }
+        }
+        return System.IO.Path.GetFullPath(current);
     }
 
     private async Task Import(string path)
@@ -316,7 +350,6 @@ public partial class MainWindow : FluentWindow
     private async Task OpenDocument(string path, bool example = false)
     {
         var request = ++documentRequest;
-        documentReloading = false;
         documentReloadPending = false;
         try
         {
@@ -369,16 +402,16 @@ public partial class MainWindow : FluentWindow
 
     private async Task ReloadDocument(string path)
     {
+        var request = documentRequest;
         if (document?.Path != path)
             return;
-        if (documentReloading)
+        if (reloadingRequest == request)
         {
             documentReloadPending = true;
             return;
         }
 
-        documentReloading = true;
-        var request = documentRequest;
+        reloadingRequest = request;
         try
         {
             while (true)
@@ -410,8 +443,8 @@ public partial class MainWindow : FluentWindow
         }
         finally
         {
-            if (request == documentRequest)
-                documentReloading = false;
+            if (reloadingRequest == request)
+                reloadingRequest = 0;
         }
     }
 
@@ -456,20 +489,30 @@ public partial class MainWindow : FluentWindow
         if (string.IsNullOrEmpty(documentPath))
             return;
 
-        var docDir = System.IO.Path.GetDirectoryName(documentPath)!;
-        var watchRoot = workspace is not null && IsWithinRoot(documentPath, workspace.Path)
-            ? workspace.Path
-            : docDir;
+        var watchRoot = GetMediaRoot(documentPath);
         if (!Directory.Exists(watchRoot))
             return;
 
+        var docDir = System.IO.Path.GetDirectoryName(documentPath)!;
         mediaWatcher = new LiveFileWatcherService(
             watchRoot, "*.*", true,
             NotifyFilters.LastWrite | NotifyFilters.FileName | NotifyFilters.Size,
-            () =>
+            paths =>
             {
-                if (document?.Path == documentPath)
-                    Send(new { type = "refreshMedia", tick = DateTime.UtcNow.Ticks });
+                if (document?.Path != documentPath)
+                    return;
+                if (paths is null)
+                {
+                    Send(new { type = "refreshMedia", tick = DateTime.UtcNow.Ticks, paths = (string[]?)null });
+                    return;
+                }
+                var changedImages = paths
+                    .Where(p => ImageTypes.Contains(System.IO.Path.GetExtension(p)))
+                    .Select(p => System.IO.Path.GetRelativePath(docDir, p).Replace('\\', '/'))
+                    .Distinct(StringComparer.OrdinalIgnoreCase)
+                    .ToArray();
+                if (changedImages.Length > 0)
+                    Send(new { type = "refreshMedia", tick = DateTime.UtcNow.Ticks, paths = changedImages });
             });
     }
 
@@ -553,7 +596,6 @@ public partial class MainWindow : FluentWindow
     private void GoHome()
     {
         documentRequest++;
-        documentReloading = false;
         documentReloadPending = false;
         documentWatcher?.Dispose();
         documentWatcher = null;

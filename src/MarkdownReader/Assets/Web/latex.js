@@ -46,6 +46,17 @@ const sectionDepth = {
   part: 1, chapter: 1, section: 2, subsection: 3, subsubsection: 4, paragraph: 5, subparagraph: 6
 };
 
+function findVerbEnd(text, index) {
+  if (!text.startsWith("\\verb", index)) return -1;
+  let bs = 0;
+  for (let k = index - 1; k >= 0 && text[k] === "\\"; k--) bs++;
+  if (bs % 2 !== 0) return -1;
+  const afterVerb = text[index + 5] === "*" ? index + 6 : index + 5;
+  if (afterVerb >= text.length || /[a-zA-Z]/.test(text[afterVerb])) return -1;
+  const end = text.indexOf(text[afterVerb], afterVerb + 1);
+  return end === -1 ? -1 : end;
+}
+
 function stripComments(source) {
   const lines = source.replace(/\r\n?/g, "\n").split("\n");
   let inVerbatim = false;
@@ -56,19 +67,10 @@ function stripComments(source) {
       return line;
     }
     for (let i = 0; i < line.length; i++) {
-      if (line.startsWith("\\verb", i)) {
-        let bs = 0;
-        for (let k = i - 1; k >= 0 && line[k] === "\\"; k--) bs++;
-        if (bs % 2 === 0) {
-          const afterVerb = line[i + 5] === "*" ? i + 6 : i + 5;
-          if (afterVerb < line.length && !/[a-zA-Z]/.test(line[afterVerb])) {
-            const end = line.indexOf(line[afterVerb], afterVerb + 1);
-            if (end !== -1) {
-              i = end;
-              continue;
-            }
-          }
-        }
+      const verbEnd = findVerbEnd(line, i);
+      if (verbEnd !== -1) {
+        i = verbEnd;
+        continue;
       }
       if (line[i] === "%") {
         let bs = 0;
@@ -159,13 +161,25 @@ function extractMeta(source) {
 }
 
 function findMatchingEnd(text, envName, fromIndex) {
-  const token = new RegExp(`\\\\(begin|end)\\s*\\{${envName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\}`, "g");
-  token.lastIndex = fromIndex;
+  const escaped = envName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const token = new RegExp(`^\\\\(begin|end)\\s*\\{${escaped}\\}`);
   let depth = 1;
-  let match;
-  while ((match = token.exec(text)) !== null) {
+  for (let i = fromIndex; i < text.length; i++) {
+    const verbEnd = findVerbEnd(text, i);
+    if (verbEnd !== -1) {
+      i = verbEnd;
+      continue;
+    }
+    if (text[i] !== "\\") continue;
+    if (text[i + 1] === "\\") {
+      i++;
+      continue;
+    }
+    const match = token.exec(text.slice(i));
+    if (!match) continue;
     depth += match[1] === "begin" ? 1 : -1;
-    if (depth === 0) return { bodyEnd: match.index, end: token.lastIndex };
+    if (depth === 0) return { bodyEnd: i, end: i + match[0].length };
+    i += match[0].length - 1;
   }
   return null;
 }
@@ -201,16 +215,12 @@ function parseInline(input, macros, depth = 0) {
 
   let i = 0;
   while (i < input.length) {
-    if (input.startsWith("\\verb", i)) {
-      const afterVerb = input[i + 5] === "*" ? i + 6 : i + 5;
-      if (afterVerb < input.length && !/[a-zA-Z]/.test(input[afterVerb])) {
-        const end = input.indexOf(input[afterVerb], afterVerb + 1);
-        if (end !== -1) {
-          push({ type: "inlineCode", value: input.slice(afterVerb + 1, end) });
-          i = end + 1;
-          continue;
-        }
-      }
+    const verbEnd = findVerbEnd(input, i);
+    if (verbEnd !== -1) {
+      const start = input[i + 5] === "*" ? i + 7 : i + 6;
+      push({ type: "inlineCode", value: input.slice(start, verbEnd) });
+      i = verbEnd + 1;
+      continue;
     }
     if (input[i] === "$" && input[i + 1] !== "$") {
       let end = i + 1;
@@ -440,14 +450,16 @@ function parseList(body, ordered, macros, theoremLabels) {
   let envDepth = 0;
   let itemStart = -1;
   for (let i = 0; i < body.length; i++) {
-    if (body.startsWith("\\verb", i)) {
-      const afterVerb = body[i + 5] === "*" ? i + 6 : i + 5;
-      if (afterVerb < body.length && !/[a-zA-Z]/.test(body[afterVerb])) {
-        const end = body.indexOf(body[afterVerb], afterVerb + 1);
-        if (end !== -1) { i = end; continue; }
-      }
+    const verbEnd = findVerbEnd(body, i);
+    if (verbEnd !== -1) {
+      i = verbEnd;
+      continue;
     }
     if (body[i] !== "\\") continue;
+    if (body[i + 1] === "\\") {
+      i++;
+      continue;
+    }
     const envMatch = /^\\(begin|end)\s*\{[^}]+\}/.exec(body.slice(i));
     if (envMatch) {
       envDepth += envMatch[1] === "begin" ? 1 : -1;
@@ -499,7 +511,15 @@ function parseTabular(body, macros) {
   };
 }
 
-function parseBlocks(body, macros, theoremLabels) {
+function findRawSlice(rawSource, cleanedSnippet) {
+  if (!rawSource) return cleanedSnippet.trim();
+  const firstLine = cleanedSnippet.split("\n")[0].trim();
+  if (!firstLine) return cleanedSnippet.trim();
+  const idx = rawSource.lastIndexOf(firstLine);
+  return idx !== -1 ? rawSource.slice(idx).trim() : cleanedSnippet.trim();
+}
+
+function parseBlocks(body, macros, theoremLabels, rawSource = "") {
   const blocks = [];
   let paragraph = [];
   const flushParagraph = () => {
@@ -606,13 +626,12 @@ function parseBlocks(body, macros, theoremLabels) {
       const endInfo = findMatchingEnd(body, env, afterBegin);
       if (!endInfo) {
         flushParagraph();
-        blocks.push({ type: "code", lang: "latex", value: body.slice(i).trim() });
+        blocks.push({ type: "code", lang: "latex", value: findRawSlice(rawSource, body.slice(i)) });
         break;
       }
-      if (endInfo) {
-        flushParagraph();
-        let envBody = body.slice(afterBegin, endInfo.bodyEnd);
-        const opt = readGroup(envBody, skipSpaces(envBody, 0), "[", "]");
+      flushParagraph();
+      let envBody = body.slice(afterBegin, endInfo.bodyEnd);
+      const opt = readGroup(envBody, skipSpaces(envBody, 0), "[", "]");
         const optTitle = opt ? opt.content.trim() : "";
         if (opt && !mathEnvs.has(env) && env !== "tabular") envBody = envBody.slice(opt.end);
 
@@ -689,13 +708,29 @@ function parseBlocks(body, macros, theoremLabels) {
         } else {
           blocks.push({ type: "code", lang: "latex", value: body.slice(i, endInfo.end).trim() });
         }
-        i = endInfo.end;
-        continue;
-      }
+      i = endInfo.end;
+      continue;
     }
 
     const nextLine = body.indexOf("\n", i);
-    const end = nextLine === -1 ? body.length : nextLine;
+    let end = nextLine === -1 ? body.length : nextLine;
+    let inlineEnv = -1;
+    for (let k = i; k < end; k++) {
+      const verbEnd = findVerbEnd(body, k);
+      if (verbEnd !== -1) { k = verbEnd; continue; }
+      if (body[k] === "\\" && body[k + 1] === "\\") { k++; continue; }
+      if (body[k] === "\\" && /^\\begin\s*\{[^}]+\}/.test(body.slice(k, end))) {
+        inlineEnv = k;
+        break;
+      }
+    }
+    if (inlineEnv !== -1) {
+      const before = body.slice(i, inlineEnv).trim();
+      if (before) paragraph.push(before);
+      flushParagraph();
+      i = inlineEnv;
+      continue;
+    }
     const line = body.slice(i, end).trim();
     if (line) paragraph.push(line);
     i = nextLine === -1 ? body.length : nextLine + 1;
@@ -719,6 +754,6 @@ export function parseLatexToMdast(rawText) {
   if (meta.title) nodes.push({ type: "heading", depth: 1, children: parseInline(meta.title, textMacros) });
   const subtitle = [meta.author, meta.date].filter(Boolean).join(" · ");
   if (subtitle) nodes.push({ type: "blockquote", children: [{ type: "paragraph", children: parseInline(subtitle, textMacros) }] });
-  nodes.push(...parseBlocks(body.trim(), textMacros, theoremLabels));
+  nodes.push(...parseBlocks(body.trim(), textMacros, theoremLabels, rawText));
   return { children: nodes, macros: mathMacros };
 }

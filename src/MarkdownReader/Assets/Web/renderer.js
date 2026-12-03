@@ -50,7 +50,8 @@ let mermaidCounter = 0;
 let lightboxState = { scale: 1, x: 0, y: 0 };
 let anchorSession;
 let mediaTick = "";
-let suppressScrollReset = false;
+let scrollEpoch = 0;
+let handledScrollEpoch = 0;
 
 const articleObserver = new ResizeObserver(() => compensateAnchor());
 
@@ -434,6 +435,21 @@ function stopAnchorSession() {
   anchorSession = undefined;
 }
 
+function setManuscriptScrollTop(nextTop) {
+  if (Math.abs(manuscript.scrollTop - nextTop) < 0.5) return;
+  scrollEpoch++;
+  manuscript.scrollTop = nextTop;
+}
+
+function captureViewportAnchor() {
+  if (manuscript.scrollTop <= 0 || !blocks.length) return null;
+  const viewportTop = manuscript.getBoundingClientRect().top;
+  const index = blocks.findIndex(block => block.element.getBoundingClientRect().bottom > viewportTop);
+  if (index < 0) return null;
+  const element = blocks[index].element;
+  return { index, element, top: element.getBoundingClientRect().top };
+}
+
 function compensateAnchor() {
   if (!anchorSession || !anchorSession.element.isConnected) {
     if (anchorSession) stopAnchorSession();
@@ -441,9 +457,7 @@ function compensateAnchor() {
   }
   const delta = anchorSession.element.getBoundingClientRect().top - anchorSession.top;
   if (Math.abs(delta) < 0.5) return;
-  suppressScrollReset = true;
-  manuscript.scrollTop += delta;
-  requestAnimationFrame(() => { suppressScrollReset = false; });
+  setManuscriptScrollTop(manuscript.scrollTop + delta);
 }
 
 function beginAnchorSession(element, top) {
@@ -456,10 +470,25 @@ function beginAnchorSession(element, top) {
   }
 }
 
-function refreshMedia(tick) {
-  mediaTick = String(tick ?? Date.now());
-  for (const img of article.querySelectorAll("img")) {
-    if (!img.dataset.baseSrc) continue;
+function normalizeMediaPath(url) {
+  return url.replace(/\\/g, "/").replace(/^\.\//, "");
+}
+
+function refreshMedia(tick, paths) {
+  const targets = Array.isArray(paths)
+    ? new Set(paths.map(p => normalizeMediaPath(p).toLowerCase()))
+    : null;
+  const matched = [...article.querySelectorAll("img")].filter(img =>
+    img.dataset.baseSrc && (!targets || targets.has((img.dataset.mediaPath || "").toLowerCase()))
+  );
+  if (!matched.length) return;
+
+  if (!anchorSession) {
+    const captured = captureViewportAnchor();
+    if (captured) beginAnchorSession(captured.element, captured.top);
+  }
+  mediaTick = String(tick);
+  for (const img of matched) {
     if (anchorSession) img.addEventListener("load", compensateAnchor, { once: true });
     img.src = `${img.dataset.baseSrc}&t=${encodeURIComponent(mediaTick)}`;
   }
@@ -563,6 +592,7 @@ function renderNode(node, definitions) {
         }
         const baseSrc = `https://media.folio.local/image?${encodeURIComponent(relative)}`;
         target.dataset.baseSrc = baseSrc;
+        target.dataset.mediaPath = normalizeMediaPath(relative);
         target.src = mediaTick ? `${baseSrc}&t=${encodeURIComponent(mediaTick)}` : baseSrc;
       }
       return target;
@@ -626,6 +656,7 @@ function renderDocument(incoming, live, savedProgress) {
   const macroSignature = isLatex ? JSON.stringify(activeMacros) : "";
   const next = nodes.filter(node => node.type !== "definition").map(node => ({
     node,
+    line: node.position?.start?.line,
     signature: macroSignature + JSON.stringify(node, (key, value) => {
       if (key === "position") return undefined;
       if (key === "identifier" && definitions.has(value)) {
@@ -642,6 +673,7 @@ function renderDocument(incoming, live, savedProgress) {
     : -1;
   const anchor = blocks[anchorIndex]?.element;
   const anchorOffset = anchor?.getBoundingClientRect().top;
+  const anchorLine = blocks[anchorIndex]?.line;
 
   if (live) {
     let prefix = 0;
@@ -679,23 +711,43 @@ function renderDocument(incoming, live, savedProgress) {
     ((incoming.text.match(/[a-z0-9]+/gi) ?? []).length / 230)));
   byId("metadata").textContent = `${dateFormat.format(new Date(incoming.updated))} · 约 ${numberFormat.format(minutes)} 分钟阅读`;
   updateOutline();
-  if (!live || anchorIndex < 0) manuscript.scrollTop = 0;
+  if (!live || anchorIndex < 0) setManuscriptScrollTop(0);
   if (!live && reading.rememberProgress && typeof savedProgress === "number" && savedProgress > 0) {
     requestAnimationFrame(() => {
       const maxScroll = manuscript.scrollHeight - manuscript.clientHeight;
       if (maxScroll > 0) {
-        manuscript.scrollTop = Math.round(maxScroll * Math.min(1, savedProgress));
+        setManuscriptScrollTop(Math.round(maxScroll * Math.min(1, savedProgress)));
         refreshActiveHeading();
       }
     });
   }
   if (anchor && next.length > 0) {
-    const priorAnchor = blocks.slice(0, anchorIndex).reverse().find(block => retained.has(block.element));
-    const fallback = priorAnchor
-      ? next.findIndex(block => block.element === priorAnchor.element) + anchorIndex - blocks.indexOf(priorAnchor)
-      : anchorIndex;
-    const restored = anchor.isConnected ? anchor : next[Math.min(fallback, next.length - 1)].element;
-    manuscript.scrollTop += restored.getBoundingClientRect().top - anchorOffset;
+    let restored = anchor.isConnected ? anchor : null;
+    if (!restored) {
+      const priorAnchor = blocks.slice(0, anchorIndex).reverse().find(block => retained.has(block.element));
+      const afterAnchor = blocks.slice(anchorIndex + 1).find(block => retained.has(block.element));
+      const rangeStart = priorAnchor ? next.findIndex(block => block.element === priorAnchor.element) + 1 : 0;
+      const rangeEnd = afterAnchor ? next.findIndex(block => block.element === afterAnchor.element) : next.length;
+      if (typeof anchorLine === "number" && rangeStart < rangeEnd) {
+        let bestIdx = rangeStart;
+        let bestDist = Infinity;
+        for (let k = rangeStart; k < rangeEnd; k++) {
+          if (typeof next[k].line !== "number") continue;
+          const dist = Math.abs(next[k].line - anchorLine);
+          if (dist < bestDist) {
+            bestDist = dist;
+            bestIdx = k;
+          }
+        }
+        restored = next[bestIdx].element;
+      } else {
+        const fallback = priorAnchor
+          ? next.findIndex(block => block.element === priorAnchor.element) + anchorIndex - blocks.indexOf(priorAnchor)
+          : anchorIndex;
+        restored = next[Math.min(Math.max(0, fallback), next.length - 1)].element;
+      }
+    }
+    setManuscriptScrollTop(manuscript.scrollTop + restored.getBoundingClientRect().top - anchorOffset);
     beginAnchorSession(restored, anchorOffset);
   }
   blocks = next;
@@ -745,7 +797,11 @@ function refreshActiveHeading() {
 }
 
 manuscript.addEventListener("scroll", () => {
-  if (!suppressScrollReset && anchorSession) stopAnchorSession();
+  if (handledScrollEpoch !== scrollEpoch) {
+    handledScrollEpoch = scrollEpoch;
+  } else if (anchorSession) {
+    stopAnchorSession();
+  }
   if (scrollFrame) return;
   scrollFrame = requestAnimationFrame(() => {
     scrollFrame = undefined;
@@ -1118,7 +1174,7 @@ bridge.addEventListener("message", event => {
     case "panel": showPanel(message.panel); break;
     case "error": showNotice(message.message); break;
     case "document": renderDocument(message.document, message.live, message.progress); break;
-    case "refreshMedia": refreshMedia(message.tick); break;
+    case "refreshMedia": refreshMedia(message.tick, message.paths); break;
     case "home":
       stopAnchorSession();
       saveReadingProgress();
