@@ -88,6 +88,7 @@
 | `settings` | `reading: ReadingSettings, dark: bool` | 同步主题状态、排版参数、字体与大纲开关 |
 | `recent` | `recent: [{ path, isActive, name, displayName }]` | 同步欢迎页「最近查阅」列表 |
 | `document` | `document: { path, name, text, updated, isExample, format }, live: bool, progress?: number` | 首次打开（`live=false`，按需携带上次阅读进度比例 `0–1`）或 Agent 热更新（`live=true`）；`format` 为 `"markdown"` 或 `"latex"` |
+| `refreshMedia` | `tick: number, paths: string[] \| null` | 本地图片发生变更时触发；`paths` 为相对当前文档的规范化路径列表（`null` 表示全量重刷） |
 | `home` | 无 | 切回初始欢迎页并清空当前文档状态 |
 | `panel` | `panel: "find" \| "typography" \| "theme"` | 切换对应顶部浮层（重复点击自动 Toggle 关闭） |
 | `error` | `message: string` | 底部毛玻璃 Toast 提示错误 |
