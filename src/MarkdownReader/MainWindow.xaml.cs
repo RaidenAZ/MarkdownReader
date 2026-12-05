@@ -860,12 +860,18 @@ public partial class MainWindow : FluentWindow
         SaveState();
     }
 
-    private void SaveWindowPlacement(object? sender, System.ComponentModel.CancelEventArgs args)
+    private void OnWindowClosing(object? sender, System.ComponentModel.CancelEventArgs args)
     {
         var bounds = RestoreBounds;
         if (!bounds.IsEmpty)
             state.Window = new WindowPlacement(bounds.Left, bounds.Top, bounds.Width, bounds.Height, WindowState == WindowState.Maximized);
         SaveState();
+
+        if (followsSystem)
+        {
+            SystemThemeWatcher.UnWatch(this);
+            followsSystem = false;
+        }
     }
 
     private void CloseWindow(object? sender, EventArgs args)
@@ -874,8 +880,6 @@ public partial class MainWindow : FluentWindow
         documentRequest++;
         workspaceRequest++;
         canvasReady = false;
-        if (followsSystem)
-            SystemThemeWatcher.UnWatch(this);
         ApplicationThemeManager.Changed -= OnThemeChanged;
         documentWatcher?.Dispose();
         workspaceWatcher?.Dispose();
