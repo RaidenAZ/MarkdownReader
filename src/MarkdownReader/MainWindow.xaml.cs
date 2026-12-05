@@ -38,6 +38,7 @@ public partial class MainWindow : FluentWindow
     private int workspaceRequest;
     private bool canvasReady;
     private bool followsSystem;
+    private bool applyingTheme;
     private bool documentReloadPending;
     private DispatcherTimer? hoverTimer;
     private SidebarHover? sidebarHover;
@@ -57,6 +58,7 @@ public partial class MainWindow : FluentWindow
         this.startupPath = startupPath;
         state = storage.Load();
         InitializeComponent();
+        ApplyTheme(watchSystem: false);
         if (state.Window is { } placement &&
             new Rect(placement.Left, placement.Top, Math.Max(0, placement.Width), Math.Max(0, placement.Height))
                 .IntersectsWith(new Rect(SystemParameters.VirtualScreenLeft, SystemParameters.VirtualScreenTop,
@@ -74,7 +76,8 @@ public partial class MainWindow : FluentWindow
     {
         Loaded -= InitializeWindow;
         ApplicationThemeManager.Changed += OnThemeChanged;
-        ApplyTheme();
+        if (state.Reading.Theme == "system")
+            _ = Dispatcher.InvokeAsync(SyncSystemThemeWatcher, DispatcherPriority.Loaded);
 
         try
         {
@@ -108,26 +111,49 @@ public partial class MainWindow : FluentWindow
             await Import(startupPath);
     }
 
-    private void ApplyTheme()
+    private void SyncSystemThemeWatcher()
     {
+        if (PresentationSource.FromVisual(this) is null)
+            return;
         var follow = state.Reading.Theme == "system";
         if (follow && !followsSystem)
             SystemThemeWatcher.Watch(this, WindowBackdropType.Mica, false);
         if (!follow && followsSystem)
             SystemThemeWatcher.UnWatch(this);
         followsSystem = follow;
+    }
+
+    private void ApplyTheme(bool watchSystem = true)
+    {
+        var follow = state.Reading.Theme == "system";
+        if (watchSystem)
+            SyncSystemThemeWatcher();
         var dark = state.Reading.Theme == "dark" || (follow && ApplicationThemeManager.GetSystemTheme() == SystemTheme.Dark);
         var theme = dark ? ApplicationTheme.Dark : ApplicationTheme.Light;
-        ApplicationThemeManager.Apply(theme);
+        applyingTheme = true;
+        try
+        {
+            ApplicationThemeManager.Apply(theme);
+        }
+        finally
+        {
+            applyingTheme = false;
+        }
         UpdateTheme(theme);
     }
 
-    private void OnThemeChanged(ApplicationTheme theme, Color accent) => UpdateTheme(theme);
+    private void OnThemeChanged(ApplicationTheme theme, Color accent)
+    {
+        if (!applyingTheme)
+            UpdateTheme(theme);
+    }
 
     private void UpdateTheme(ApplicationTheme theme)
     {
         var dark = theme == ApplicationTheme.Dark;
-        WindowBackdropType = dark ? WindowBackdropType.Tabbed : WindowBackdropType.Mica;
+        var targetBackdrop = dark ? WindowBackdropType.Tabbed : WindowBackdropType.Mica;
+        if (WindowBackdropType != targetBackdrop)
+            WindowBackdropType = targetBackdrop;
         WatchDot.Fill = new SolidColorBrush(dark ? Color.FromRgb(45, 212, 191) : Color.FromRgb(13, 148, 136));
         SheetContainer.Background = new SolidColorBrush(dark
             ? Color.FromArgb(196, 24, 26, 31)
@@ -860,12 +886,18 @@ public partial class MainWindow : FluentWindow
         SaveState();
     }
 
-    private void SaveWindowPlacement(object? sender, System.ComponentModel.CancelEventArgs args)
+    private void OnWindowClosing(object? sender, System.ComponentModel.CancelEventArgs args)
     {
         var bounds = RestoreBounds;
         if (!bounds.IsEmpty)
             state.Window = new WindowPlacement(bounds.Left, bounds.Top, bounds.Width, bounds.Height, WindowState == WindowState.Maximized);
         SaveState();
+
+        if (followsSystem)
+        {
+            SystemThemeWatcher.UnWatch(this);
+            followsSystem = false;
+        }
     }
 
     private void CloseWindow(object? sender, EventArgs args)
@@ -874,8 +906,6 @@ public partial class MainWindow : FluentWindow
         documentRequest++;
         workspaceRequest++;
         canvasReady = false;
-        if (followsSystem)
-            SystemThemeWatcher.UnWatch(this);
         ApplicationThemeManager.Changed -= OnThemeChanged;
         documentWatcher?.Dispose();
         workspaceWatcher?.Dispose();

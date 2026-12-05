@@ -9,7 +9,7 @@
     FontFamily="Segoe UI Variable Text, Microsoft YaHei UI"
     WindowStartupLocation="CenterScreen" ExtendsContentIntoTitleBar="True" WindowBackdropType="Mica"
     AllowDrop="True" PreviewDragOver="DragOverWindow" PreviewDrop="DropOnWindow"
-    Loaded="InitializeWindow" Closing="SaveWindowPlacement" Closed="CloseWindow" PreviewKeyDown="OnWindowKey">
+    Loaded="InitializeWindow" Closing="OnWindowClosing" Closed="CloseWindow" PreviewKeyDown="OnWindowKey">
     <Window.Resources>
         <Style x:Key="GhostIconButton" TargetType="Button">
             <Setter Property="Width" Value="30" />
