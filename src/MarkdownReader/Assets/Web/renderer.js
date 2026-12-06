@@ -807,21 +807,52 @@ function updateOutline() {
   outlineItems.replaceChildren(links);
   outlineShell.hidden = headings.length === 0;
   syncOutlineLayout();
+  measureHeadingOffsets();
 }
+
+let headingMeasureFrame;
+function measureHeadingOffsets() {
+  if (!headings.length) return;
+  const manuscriptTop = manuscript.getBoundingClientRect().top - manuscript.scrollTop;
+  for (const entry of headings) {
+    entry.top = entry.heading.getBoundingClientRect().top - manuscriptTop;
+  }
+}
+
+new ResizeObserver(() => {
+  if (!headings.length || headingMeasureFrame) return;
+  headingMeasureFrame = requestAnimationFrame(() => {
+    headingMeasureFrame = undefined;
+    measureHeadingOffsets();
+  });
+}).observe(article);
 
 function refreshActiveHeading() {
   if (!headings.length) return;
-  const top = manuscript.getBoundingClientRect().top + 55;
-  let active = headings[0];
-  for (const entry of headings) {
-    if (entry.heading.getBoundingClientRect().top > top) break;
-    active = entry;
+  const target = manuscript.scrollTop + 55;
+  let low = 0;
+  let high = headings.length - 1;
+  let activeIndex = 0;
+  while (low <= high) {
+    const mid = (low + high) >> 1;
+    if ((headings[mid].top ?? 0) <= target) {
+      activeIndex = mid;
+      low = mid + 1;
+    } else {
+      high = mid - 1;
+    }
   }
+  const active = headings[activeIndex];
   const previous = outlineItems.querySelector("[aria-current]");
   if (previous === active.link) return;
   previous?.removeAttribute("aria-current");
   active.link.setAttribute("aria-current", "location");
-  active.link.scrollIntoView({ block: "nearest" });
+  const linkTop = active.link.offsetTop;
+  const linkBottom = linkTop + active.link.offsetHeight;
+  const viewTop = outlineItems.scrollTop;
+  const viewBottom = viewTop + outlineItems.clientHeight;
+  if (linkTop < viewTop) outlineItems.scrollTop = linkTop;
+  else if (linkBottom > viewBottom) outlineItems.scrollTop = linkBottom - outlineItems.clientHeight;
 }
 
 manuscript.addEventListener("scroll", () => {
@@ -1238,4 +1269,14 @@ bridge.addEventListener("message", event => {
       break;
   }
 });
+document.addEventListener("dragover", event => {
+  if (event.dataTransfer?.types?.includes("Files")) event.preventDefault();
+});
+document.addEventListener("drop", event => {
+  const files = event.dataTransfer?.files;
+  if (!files?.length) return;
+  event.preventDefault();
+  bridge.postMessageWithAdditionalObjects({ action: "drop" }, Array.from(files));
+});
+
 send("ready");
