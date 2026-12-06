@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Windows;
@@ -98,6 +99,7 @@ public partial class MainWindow : FluentWindow
             core.WebResourceRequested += ServeImage;
             core.WebMessageReceived += ReceiveMessage;
             core.Navigate(CanvasUrl);
+            UpdateCanvasRegion();
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidOperationException
             or System.Runtime.InteropServices.COMException or WebView2RuntimeNotFoundException)
@@ -156,8 +158,11 @@ public partial class MainWindow : FluentWindow
             WindowBackdropType = targetBackdrop;
         WatchDot.Fill = new SolidColorBrush(dark ? Color.FromRgb(45, 212, 191) : Color.FromRgb(13, 148, 136));
         SheetContainer.Background = new SolidColorBrush(dark
-            ? Color.FromArgb(196, 24, 26, 31)
-            : Color.FromArgb(214, 252, 252, 253));
+            ? Color.FromRgb(24, 26, 31)
+            : Color.FromRgb(252, 252, 253));
+        Canvas.DefaultBackgroundColor = dark
+            ? System.Drawing.Color.FromArgb(255, 24, 26, 31)
+            : System.Drawing.Color.FromArgb(255, 252, 252, 253);
         SheetContainer.BorderBrush = new SolidColorBrush(dark
             ? Color.FromArgb(36, 255, 255, 255)
             : Color.FromArgb(22, 15, 23, 42));
@@ -228,6 +233,10 @@ public partial class MainWindow : FluentWindow
                 break;
             case "example":
                 await OpenDocument(System.IO.Path.Combine(AppContext.BaseDirectory, "Assets", "Web", "example.md"), example: true);
+                break;
+            case "drop":
+                if (args.AdditionalObjects?.OfType<CoreWebView2File>().FirstOrDefault() is { Path: { Length: > 0 } droppedPath })
+                    await Import(droppedPath);
                 break;
             case "settings" when message.TryGetProperty("reading", out var reading):
                 try
@@ -977,4 +986,29 @@ public partial class MainWindow : FluentWindow
         if (args.Data.GetData(DataFormats.FileDrop) is string[] { Length: > 0 } paths)
             await Import(paths[0]);
     }
+
+    private void UpdateCanvasRegion(object? sender = null, SizeChangedEventArgs? args = null)
+    {
+        var handle = Canvas.Handle;
+        if (handle == IntPtr.Zero || Canvas.ActualWidth <= 0 || Canvas.ActualHeight <= 0)
+            return;
+        var dpi = VisualTreeHelper.GetDpi(Canvas);
+        var width = Math.Max(1, (int)Math.Ceiling(Canvas.ActualWidth * dpi.DpiScaleX));
+        var height = Math.Max(1, (int)Math.Ceiling(Canvas.ActualHeight * dpi.DpiScaleY));
+        var diameter = Math.Max(2, (int)Math.Round(18 * dpi.DpiScaleX));
+        var region = CreateRoundRectRgn(0, 0, width + 1, height + 1, diameter, diameter);
+        if (region == IntPtr.Zero)
+            return;
+        if (SetWindowRgn(handle, region, true) == 0)
+            DeleteObject(region);
+    }
+
+    [DllImport("gdi32.dll")]
+    private static extern IntPtr CreateRoundRectRgn(int left, int top, int right, int bottom, int ellipseWidth, int ellipseHeight);
+
+    [DllImport("gdi32.dll")]
+    private static extern bool DeleteObject(IntPtr hObject);
+
+    [DllImport("user32.dll")]
+    private static extern int SetWindowRgn(IntPtr hWnd, IntPtr hRgn, bool redraw);
 }

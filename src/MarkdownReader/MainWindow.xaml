@@ -319,8 +319,8 @@
             <Border x:Name="SheetContainer" Grid.Column="1" Margin="0,0,8,8" CornerRadius="10"
                     BorderThickness="1" ClipToBounds="True">
                 <Grid>
-                    <web:WebView2CompositionControl x:Name="Canvas" DefaultBackgroundColor="Transparent"
-                                                    AllowExternalDrop="False" />
+                    <web:WebView2 x:Name="Canvas" AllowExternalDrop="True"
+                                  SizeChanged="UpdateCanvasRegion" />
                     <TextBlock x:Name="HostError" TextWrapping="Wrap" Visibility="Collapsed"
                                Margin="24" VerticalAlignment="Center" HorizontalAlignment="Center" />
                 </Grid>
