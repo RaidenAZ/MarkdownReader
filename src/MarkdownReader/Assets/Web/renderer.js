@@ -500,6 +500,209 @@ function refreshMedia(tick, paths) {
   }
 }
 
+const VOID_HTML_TAGS = new Set(["br", "hr", "wbr"]);
+const PAIRED_HTML_TAGS = new Set([
+  "a", "abbr", "b", "bdi", "bdo", "blockquote", "center", "cite", "code", "dd", "del", "details",
+  "div", "dl", "dt", "em", "figcaption", "figure", "h1", "h2", "h3", "h4", "h5", "h6", "i",
+  "ins", "kbd", "li", "mark", "ol", "p", "pre", "q", "rp", "rt", "ruby", "s", "samp", "small",
+  "span", "strong", "sub", "summary", "sup", "u", "ul", "var"
+]);
+const SAFE_HTML_TAGS = new Set([
+  ...VOID_HTML_TAGS,
+  ...PAIRED_HTML_TAGS,
+  "caption", "col", "colgroup", "img", "table", "tbody", "td", "tfoot", "th", "thead", "tr"
+]);
+const SAFE_ALIGN = new Set(["left", "center", "right", "justify"]);
+const htmlDomParser = new DOMParser();
+
+function isSafeHtmlSize(value) {
+  return /^\d+(?:\.\d+)?(?:px|%)?$/i.test(value.trim());
+}
+
+function buildSafeLocalImage(src, alt, title) {
+  const target = element("img");
+  target.alt = alt ?? "";
+  if (title) target.title = title;
+  if (src && !/^(?:[a-z][\w+.-]*:|[\\/])/i.test(src)) {
+    let relative = src;
+    try { relative = decodeURIComponent(relative); } catch (error) {
+      if (!(error instanceof URIError)) throw error;
+    }
+    const baseSrc = `https://media.folio.local/image?${encodeURIComponent(relative)}`;
+    target.dataset.baseSrc = baseSrc;
+    target.dataset.mediaPath = normalizeMediaPath(relative);
+    target.src = mediaTick ? `${baseSrc}&t=${encodeURIComponent(mediaTick)}` : baseSrc;
+  } else if (/^data:image\/(?:png|jpe?g|gif|webp|avif|bmp|ico);base64,/i.test(src ?? "")) {
+    target.src = src;
+  }
+  return target;
+}
+
+function sanitizeHtmlElement(sourceEl, targetEl) {
+  const tag = sourceEl.tagName.toLowerCase();
+  if (sourceEl.hasAttribute("title")) targetEl.title = sourceEl.getAttribute("title");
+  if (sourceEl.hasAttribute("dir")) {
+    const dir = sourceEl.getAttribute("dir")?.toLowerCase();
+    if (dir === "ltr" || dir === "rtl" || dir === "auto") targetEl.dir = dir;
+  }
+  const align = sourceEl.getAttribute("align")?.toLowerCase();
+  if (align && SAFE_ALIGN.has(align)) targetEl.style.textAlign = align;
+  const inlineAlign = sourceEl.getAttribute("style")?.match(/(?:^|;)\s*text-align\s*:\s*(left|center|right|justify)\s*(?:;|$)/i)?.[1]?.toLowerCase();
+  if (inlineAlign && SAFE_ALIGN.has(inlineAlign)) targetEl.style.textAlign = inlineAlign;
+
+  if (tag === "a") {
+    const href = sourceEl.getAttribute("href")?.trim();
+    if (href && (href.startsWith("#") || /^(https?:\/\/|mailto:)/i.test(href))) targetEl.href = href;
+  } else if (tag === "details") {
+    if (sourceEl.hasAttribute("open")) targetEl.open = true;
+  } else if (tag === "ol") {
+    const start = Number(sourceEl.getAttribute("start"));
+    if (Number.isInteger(start)) targetEl.start = start;
+    if (sourceEl.hasAttribute("reversed")) targetEl.reversed = true;
+  } else if (tag === "td" || tag === "th") {
+    const colspan = Number(sourceEl.getAttribute("colspan"));
+    const rowspan = Number(sourceEl.getAttribute("rowspan"));
+    if (Number.isInteger(colspan) && colspan > 1 && colspan <= 50) targetEl.colSpan = colspan;
+    if (Number.isInteger(rowspan) && rowspan > 1 && rowspan <= 50) targetEl.rowSpan = rowspan;
+    const scope = sourceEl.getAttribute("scope")?.toLowerCase();
+    if (tag === "th" && (scope === "col" || scope === "row" || scope === "colgroup" || scope === "rowgroup")) targetEl.scope = scope;
+  } else if (tag === "col" || tag === "colgroup") {
+    const span = Number(sourceEl.getAttribute("span"));
+    if (Number.isInteger(span) && span > 1 && span <= 50) targetEl.span = span;
+  }
+  return targetEl;
+}
+
+function createSafeHtmlContainer(tag, rawOpenHtml) {
+  const el = element(tag === "center" ? "div" : tag);
+  if (tag === "center") el.style.textAlign = "center";
+  if (!rawOpenHtml) return el;
+  const doc = htmlDomParser.parseFromString(`${rawOpenHtml}</${tag}>`, "text/html");
+  const parsed = doc.body.firstElementChild;
+  if (parsed && parsed.tagName.toLowerCase() === tag) sanitizeHtmlElement(parsed, el);
+  return el;
+}
+
+function sanitizeDomNode(domNode) {
+  if (domNode.nodeType === Node.TEXT_NODE) return document.createTextNode(domNode.nodeValue);
+  if (domNode.nodeType === Node.COMMENT_NODE) return document.createDocumentFragment();
+  if (domNode.nodeType !== Node.ELEMENT_NODE) return document.createDocumentFragment();
+
+  const tag = domNode.tagName.toLowerCase();
+  if (!SAFE_HTML_TAGS.has(tag)) return null;
+
+  if (tag === "img") {
+    const img = buildSafeLocalImage(domNode.getAttribute("src"), domNode.getAttribute("alt"), domNode.getAttribute("title"));
+    const width = domNode.getAttribute("width");
+    const height = domNode.getAttribute("height");
+    if (width && isSafeHtmlSize(width)) img.style.width = /^\d+(?:\.\d+)?$/.test(width.trim()) ? `${width.trim()}px` : width.trim();
+    if (height && isSafeHtmlSize(height)) img.style.height = /^\d+(?:\.\d+)?$/.test(height.trim()) ? `${height.trim()}px` : height.trim();
+    return img;
+  }
+
+  const target = element(tag === "center" ? "div" : tag);
+  if (tag === "center") target.style.textAlign = "center";
+  sanitizeHtmlElement(domNode, target);
+  if (VOID_HTML_TAGS.has(tag)) return target;
+
+  for (const child of domNode.childNodes) {
+    const clean = sanitizeDomNode(child);
+    if (!clean) return null;
+    target.append(clean);
+  }
+  if (tag === "table") {
+    const wrapper = element("div", "table-scroll");
+    wrapper.append(target);
+    return wrapper;
+  }
+  return target;
+}
+
+function renderHtmlValue(raw) {
+  const trimmed = raw.trim();
+  if (!trimmed) return document.createTextNode(raw);
+  if (/^(?:<!--[\s\S]*?-->\s*)+$/.test(trimmed)) return document.createDocumentFragment();
+
+  const voidMatch = trimmed.match(/^<(br|hr|wbr)(?:\s+(?:[^>"']|"[^"]*"|'[^']*')*)?\s*\/?>$/i);
+  if (voidMatch) return element(voidMatch[1].toLowerCase());
+
+  if (classifyHtmlToken(trimmed)?.kind === "open") return document.createTextNode(raw);
+
+  if (!/^<[a-z]/i.test(trimmed)) return document.createTextNode(raw);
+  const leadTag = trimmed.match(/^<([a-z][a-z0-9-]*)(?=[\s/>])/i)?.[1]?.toLowerCase();
+  if (!leadTag || !SAFE_HTML_TAGS.has(leadTag)) return document.createTextNode(raw);
+
+  const doc = htmlDomParser.parseFromString(raw, "text/html");
+  if (doc.body.childNodes.length === 0) return document.createTextNode(raw);
+  const fragment = document.createDocumentFragment();
+  for (const child of doc.body.childNodes) {
+    const clean = sanitizeDomNode(child);
+    if (!clean) return document.createTextNode(raw);
+    fragment.append(clean);
+  }
+  return fragment;
+}
+
+function classifyHtmlToken(raw) {
+  const trimmed = raw.trim();
+  const closeMatch = trimmed.match(/^<\/([a-z][a-z0-9-]*)\s*>$/i);
+  if (closeMatch) {
+    const tag = closeMatch[1].toLowerCase();
+    return PAIRED_HTML_TAGS.has(tag) ? { kind: "close", tag } : null;
+  }
+  const openMatch = trimmed.match(/^<([a-z][a-z0-9-]*)(\s+(?:[^>"']|"[^"]*"|'[^']*')*)?\s*>$/i);
+  if (openMatch && !/\/\s*>$/.test(trimmed)) {
+    const tag = openMatch[1].toLowerCase();
+    if (PAIRED_HTML_TAGS.has(tag)) return { kind: "open", tag, rawOpen: trimmed, rest: "" };
+  }
+  const detailsMatch = trimmed.match(/^(<details(?:\s+(?:[^>"']|"[^"]*"|'[^']*')*)?>)\s*([\s\S]+)$/i);
+  if (detailsMatch && !/<\/details\s*>/i.test(trimmed)) {
+    return { kind: "open", tag: "details", rawOpen: detailsMatch[1], rest: detailsMatch[2] };
+  }
+  return null;
+}
+
+function pairHtmlNodes(children) {
+  if (!Array.isArray(children) || children.length === 0) return children;
+  const result = [];
+  for (let i = 0; i < children.length; i++) {
+    const node = children[i];
+    if (node.type === "html") {
+      const token = classifyHtmlToken(node.value);
+      if (token?.kind === "open") {
+        let depth = 1;
+        let closeIndex = -1;
+        for (let j = i + 1; j < children.length; j++) {
+          if (children[j].type !== "html") continue;
+          const nextToken = classifyHtmlToken(children[j].value);
+          if (!nextToken || nextToken.tag !== token.tag) continue;
+          if (nextToken.kind === "open") depth++;
+          else if (nextToken.kind === "close" && --depth === 0) {
+            closeIndex = j;
+            break;
+          }
+        }
+        if (closeIndex !== -1) {
+          const inner = children.slice(i + 1, closeIndex);
+          if (token.rest) inner.unshift({ type: "html", value: token.rest });
+          result.push({
+            type: "htmlElement",
+            tag: token.tag,
+            rawOpen: token.rawOpen,
+            position: node.position,
+            children: pairHtmlNodes(inner)
+          });
+          i = closeIndex;
+          continue;
+        }
+      }
+    }
+    if (Array.isArray(node.children)) node.children = pairHtmlNodes(node.children);
+    result.push(node);
+  }
+  return result;
+}
+
 function renderNode(node, definitions) {
   const render = child => renderNode(child, definitions);
   const wrap = (tag, children = node.children) => {
@@ -588,22 +791,15 @@ function renderNode(node, definitions) {
     case "imageReference":
     case "image": {
       const image = node.type === "imageReference" ? definitions.get(node.identifier) : node;
-      const target = element("img");
-      target.alt = node.alt;
-      if (image?.title) target.title = image.title;
-      if (image?.url && !/^(?:[a-z][\w+.-]*:|[\\/])/i.test(image.url)) {
-        let relative = image.url;
-        try { relative = decodeURIComponent(relative); } catch (error) {
-          if (!(error instanceof URIError)) throw error;
-        }
-        const baseSrc = `https://media.folio.local/image?${encodeURIComponent(relative)}`;
-        target.dataset.baseSrc = baseSrc;
-        target.dataset.mediaPath = normalizeMediaPath(relative);
-        target.src = mediaTick ? `${baseSrc}&t=${encodeURIComponent(mediaTick)}` : baseSrc;
-      }
+      const target = buildSafeLocalImage(image?.url, node.alt, image?.title);
       return target;
     }
-    case "html": return element("span", "", node.value);
+    case "htmlElement": {
+      const container = createSafeHtmlContainer(node.tag, node.rawOpen);
+      container.append(...node.children.map(render));
+      return container;
+    }
+    case "html": return renderHtmlValue(node.value);
     default: return node.children ? wrap("span") : document.createTextNode(node.value ?? "");
   }
 }
@@ -675,6 +871,7 @@ function renderDocument(incoming, live, savedProgress) {
       }
     }
     prepareNodes(nodes);
+    nodes = pairHtmlNodes(nodes);
   }
   const macroSignature = isLatex ? JSON.stringify(activeMacros) : "";
   const next = nodes.filter(node => node.type !== "definition").map(node => ({
