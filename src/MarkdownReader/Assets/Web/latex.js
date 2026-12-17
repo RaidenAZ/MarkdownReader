@@ -220,7 +220,7 @@ function preprocessMath(raw) {
 
 function textNode(value) { return { type: "text", value }; }
 
-function parseInline(input, macros, depth = 0) {
+function parseInline(input, macros, depth = 0, ctx = null) {
   const nodes = [];
   let buffer = "";
   const flush = () => {
@@ -333,11 +333,11 @@ function parseInline(input, macros, depth = 0) {
         }
         if (cmd === "textbf" || cmd === "bf") {
           const grp = readGroup(input, cursor);
-          if (grp) { push({ type: "strong", children: parseInline(grp.content, macros) }); i = grp.end; continue; }
+          if (grp) { push({ type: "strong", children: parseInline(grp.content, macros, depth + 1, ctx) }); i = grp.end; continue; }
         }
         if (cmd === "textit" || cmd === "emph" || cmd === "it") {
           const grp = readGroup(input, cursor);
-          if (grp) { push({ type: "emphasis", children: parseInline(grp.content, macros) }); i = grp.end; continue; }
+          if (grp) { push({ type: "emphasis", children: parseInline(grp.content, macros, depth + 1, ctx) }); i = grp.end; continue; }
         }
         if (cmd === "texttt" || cmd === "code") {
           const grp = readGroup(input, cursor);
@@ -345,7 +345,7 @@ function parseInline(input, macros, depth = 0) {
         }
         if (cmd === "sout" || cmd === "st") {
           const grp = readGroup(input, cursor);
-          if (grp) { push({ type: "delete", children: parseInline(grp.content, macros) }); i = grp.end; continue; }
+          if (grp) { push({ type: "delete", children: parseInline(grp.content, macros, depth + 1, ctx) }); i = grp.end; continue; }
         }
         if (cmd === "url") {
           const grp = readGroup(input, cursor);
@@ -355,7 +355,7 @@ function parseInline(input, macros, depth = 0) {
           const urlGrp = readGroup(input, cursor);
           const textGrp = urlGrp ? readGroup(input, skipSpaces(input, urlGrp.end)) : null;
           if (urlGrp && textGrp) {
-            push({ type: "link", url: urlGrp.content.trim(), children: parseInline(textGrp.content, macros) });
+            push({ type: "link", url: urlGrp.content.trim(), children: parseInline(textGrp.content, macros, depth + 1, ctx) });
             i = textGrp.end;
             continue;
           }
@@ -375,7 +375,12 @@ function parseInline(input, macros, depth = 0) {
           if (opt) cursor = skipSpaces(input, opt.end);
           const grp = readGroup(input, cursor);
           if (grp) {
-            push({ type: "inlineCode", value: `[${grp.content.trim()}]` });
+            const keys = grp.content.split(",").map(k => k.trim()).filter(Boolean);
+            if (ctx && keys.length) {
+              push({ type: "citationReference", keys, note: opt ? opt.content.trim().replace(/~/g, "\u00a0") : "" });
+            } else {
+              push({ type: "inlineCode", value: `[${grp.content.trim()}]` });
+            }
             i = grp.end;
             continue;
           }
@@ -383,8 +388,13 @@ function parseInline(input, macros, depth = 0) {
         if (cmd === "ref" || cmd === "eqref" || cmd === "autoref") {
           const grp = readGroup(input, cursor);
           if (grp) {
-            const refText = cmd === "eqref" ? `(${grp.content.trim()})` : grp.content.trim();
-            push({ type: "inlineCode", value: refText });
+            const key = grp.content.trim();
+            if (ctx && key) {
+              push({ type: "crossReference", key, cmd });
+            } else {
+              const refText = cmd === "eqref" ? `(${key})` : key;
+              push({ type: "inlineCode", value: refText });
+            }
             i = grp.end;
             continue;
           }
@@ -392,12 +402,37 @@ function parseInline(input, macros, depth = 0) {
         if (cmd === "footnote") {
           const grp = readGroup(input, cursor);
           if (grp) {
-            push({ type: "emphasis", children: [textNode("（注："), ...parseInline(grp.content, macros), textNode("）")] });
+            if (ctx) {
+              const num = ++ctx.footnoteCounter;
+              const identifier = `tex-fn-${num}`;
+              const label = String(num);
+              const fnChildren = parseInline(grp.content.trim(), macros, depth + 1, ctx);
+              ctx.footnotes.push({
+                type: "footnoteDefinition",
+                identifier,
+                label,
+                children: [{ type: "paragraph", children: fnChildren }]
+              });
+              push({ type: "footnoteReference", identifier, label });
+            } else {
+              push({ type: "emphasis", children: [textNode("（注："), ...parseInline(grp.content, macros, depth + 1, ctx), textNode("）")] });
+            }
             i = grp.end;
             continue;
           }
         }
-        if (cmd === "label" || cmd === "index" || cmd === "hspace" || cmd === "vspace" || cmd === "centering" || cmd === "noindent") {
+        if (cmd === "label") {
+          const grp = readGroup(input, cursor);
+          if (grp) {
+            const key = grp.content.trim();
+            if (ctx && key) push({ type: "latexLabel", key });
+            i = grp.end;
+            continue;
+          }
+          i += cmdMatch[0].length;
+          continue;
+        }
+        if (cmd === "index" || cmd === "hspace" || cmd === "vspace" || cmd === "centering" || cmd === "noindent") {
           const grp = readGroup(input, cursor);
           i = grp ? grp.end : i + cmdMatch[0].length;
           continue;
@@ -405,7 +440,7 @@ function parseInline(input, macros, depth = 0) {
         if (depth < 6 && macros[`\\${cmd}`]) {
           const def = macros[`\\${cmd}`];
           if (def.args === 0) {
-            for (const node of parseInline(def.body, macros, depth + 1)) push(node);
+            for (const node of parseInline(def.body, macros, depth + 1, ctx)) push(node);
             i += cmdMatch[0].length;
             continue;
           }
@@ -436,7 +471,7 @@ function parseInline(input, macros, depth = 0) {
                 .trim();
               push({ type: "inlineCode", value: plain });
             } else {
-              for (const node of parseInline(expanded, macros, depth + 1)) push(node);
+              for (const node of parseInline(expanded, macros, depth + 1, ctx)) push(node);
             }
             i = endCursor;
             continue;
@@ -446,7 +481,7 @@ function parseInline(input, macros, depth = 0) {
         if (grp && ["textrm", "textsf", "textsc", "textup", "underline", "textcolor", "text", "mbox", "lowercase", "uppercase"].includes(cmd)) {
           const contentGrp = cmd === "textcolor" ? readGroup(input, skipSpaces(input, grp.end)) : grp;
           if (contentGrp) {
-            for (const node of parseInline(contentGrp.content, macros, depth + 1)) push(node);
+            for (const node of parseInline(contentGrp.content, macros, depth + 1, ctx)) push(node);
             i = contentGrp.end;
             continue;
           }
@@ -462,7 +497,7 @@ function parseInline(input, macros, depth = 0) {
   return nodes.length ? nodes : [textNode("")];
 }
 
-function parseList(body, ordered, macros, theoremLabels, rawSource = "") {
+function parseList(body, ordered, macros, theoremLabels, rawSource = "", ctx = null) {
   const parts = [];
   let envDepth = 0;
   let itemStart = -1;
@@ -507,7 +542,7 @@ function parseList(body, ordered, macros, theoremLabels, rawSource = "") {
       let text = raw.trim();
       const opt = readGroup(text, 0, "[", "]");
       if (opt) text = `\\textbf{${opt.content}} ${text.slice(opt.end).trim()}`;
-      const children = parseBlocks(text, macros, theoremLabels, rawSource);
+      const children = parseBlocks(text, macros, theoremLabels, rawSource, ctx);
       return {
         type: "listItem",
         children: children.length ? children : [{ type: "paragraph", children: [textNode("")] }]
@@ -516,7 +551,7 @@ function parseList(body, ordered, macros, theoremLabels, rawSource = "") {
   };
 }
 
-function parseTabular(body, macros) {
+function parseTabular(body, macros, ctx = null) {
   const cleaned = body.replace(/\\(?:hline|toprule|midrule|bottomrule|cline\{[^}]*\})/g, "").trim();
   const rows = cleaned.split(/\\\\/).map(row => row.trim()).filter(Boolean);
   if (!rows.length) return { type: "code", lang: "latex", value: body.trim() };
@@ -527,7 +562,7 @@ function parseTabular(body, macros) {
       type: "tableRow",
       children: row.split(/(?<!\\)&/).map(cell => ({
         type: "tableCell",
-        children: parseInline(cell.trim(), macros)
+        children: parseInline(cell.trim(), macros, 0, ctx)
       }))
     }))
   };
@@ -543,14 +578,52 @@ function findRawSlice(rawSource, cleanedSnippet) {
   return idx !== -1 ? rawSource.slice(idx).trim() : cleanedSnippet.trim();
 }
 
-function parseBlocks(body, macros, theoremLabels, rawSource = "") {
+function extractLabels(source) {
+  const labels = [];
+  const re = /\\label\s*\{([^}]+)\}/g;
+  let m;
+  while ((m = re.exec(source)) !== null) {
+    const key = m[1].trim();
+    if (key) labels.push(key);
+  }
+  return labels;
+}
+
+function stripInlineLabels(children, collected) {
+  if (!Array.isArray(children)) return children;
+  const out = [];
+  for (const child of children) {
+    if (child.type === "latexLabel") {
+      collected.push(child.key);
+      continue;
+    }
+    if (Array.isArray(child.children)) child.children = stripInlineLabels(child.children, collected);
+    out.push(child);
+  }
+  return out;
+}
+
+function parseBlocks(body, macros, theoremLabels, rawSource = "", ctx = null) {
   const blocks = [];
   let paragraph = [];
   const flushParagraph = () => {
     const text = paragraph.join(" ").trim();
     paragraph = [];
     if (!text) return;
-    blocks.push({ type: "paragraph", children: parseInline(text, macros) });
+    const inline = parseInline(text, macros, 0, ctx);
+    const extracted = [];
+    const cleanedInline = stripInlineLabels(inline, extracted);
+    const hasContent = cleanedInline.some(n => n.type !== "text" || n.value.trim().length > 0);
+    if (extracted.length && !hasContent && blocks.length > 0) {
+      const prev = blocks[blocks.length - 1];
+      prev.labels = [...(prev.labels ?? []), ...extracted];
+      return;
+    }
+    if (hasContent) {
+      const pNode = { type: "paragraph", children: cleanedInline };
+      if (extracted.length) pNode.labels = extracted;
+      blocks.push(pNode);
+    }
   };
 
   let i = 0;
@@ -567,7 +640,7 @@ function parseBlocks(body, macros, theoremLabels, rawSource = "") {
       if (grp && /\\begin\s*\{|\\\[|\$\$/.test(grp.content)) {
         flushParagraph();
         const stripped = grp.content.replace(/^[\s\S]*?(?=\\begin\s*\{|\\\[|\$\$)/, "");
-        blocks.push(...parseBlocks(stripped.trim(), macros, theoremLabels));
+        blocks.push(...parseBlocks(stripped.trim(), macros, theoremLabels, rawSource, ctx));
         i = grp.end;
         continue;
       }
@@ -629,8 +702,24 @@ function parseBlocks(body, macros, theoremLabels, rawSource = "") {
       const grp = readGroup(body, cursor);
       if (grp) {
         flushParagraph();
-        blocks.push({ type: "heading", depth: sectionDepth[secMatch[1]], children: parseInline(grp.content.trim(), macros) });
-        i = grp.end;
+        const headingInline = parseInline(grp.content.trim(), macros, 0, ctx);
+        const headingLabels = [];
+        const cleanHeading = stripInlineLabels(headingInline, headingLabels);
+        let nextCursor = grp.end;
+        while (true) {
+          const probe = skipSpaces(body, nextCursor);
+          const lblMatch = /^\\label\s*\{/.exec(body.slice(probe));
+          if (!lblMatch) break;
+          const lblGrp = readGroup(body, probe + lblMatch[0].length - 1);
+          if (!lblGrp) break;
+          const key = lblGrp.content.trim();
+          if (key) headingLabels.push(key);
+          nextCursor = lblGrp.end;
+        }
+        const headingNode = { type: "heading", depth: sectionDepth[secMatch[1]], children: cleanHeading };
+        if (headingLabels.length) headingNode.labels = headingLabels;
+        blocks.push(headingNode);
+        i = nextCursor;
         continue;
       }
     }
@@ -661,6 +750,7 @@ function parseBlocks(body, macros, theoremLabels, rawSource = "") {
 
         if (mathEnvs.has(env)) {
           const bare = env.replace(/\*$/, "");
+          const mathLabels = extractLabels(envBody);
           let cleanedMath = preprocessMath(envBody);
           if (bare === "eqnarray") cleanedMath = cleanedMath.replace(/\s*&\s*([^&]*?)\s*&\s*/g, " &$1 ");
           const katexEnv = bare === "multline" ? "gathered" : bare === "flalign" || bare === "eqnarray" ? "align" : bare;
@@ -669,28 +759,44 @@ function parseBlocks(body, macros, theoremLabels, rawSource = "") {
             : katexEnv === "gathered"
               ? `\\begin{gathered} ${cleanedMath} \\end{gathered}`
               : `\\begin{${katexEnv}*} ${cleanedMath} \\end{${katexEnv}*}`;
-          blocks.push({ type: "math", value: wrapped });
+          const mathNode = { type: "math", value: wrapped };
+          if (mathLabels.length) {
+            mathNode.labels = mathLabels;
+            if (ctx) mathNode.eqNumber = `(${++ctx.eqCounter})`;
+          }
+          blocks.push(mathNode);
         } else if (env === "subequations" || env === "widetext" || env === "ruledtabular" || env === "em") {
-          blocks.push(...parseBlocks(envBody.trim(), macros, theoremLabels, rawSource));
+          blocks.push(...parseBlocks(envBody.trim(), macros, theoremLabels, rawSource, ctx));
         } else if (env === "verse") {
-          blocks.push({ type: "blockquote", children: parseBlocks(envBody.trim(), macros, theoremLabels, rawSource) });
+          blocks.push({ type: "blockquote", children: parseBlocks(envBody.trim(), macros, theoremLabels, rawSource, ctx) });
         } else if (env === "thebibliography") {
           const widthArg = readGroup(envBody, skipSpaces(envBody, 0));
           const bibBody = widthArg ? envBody.slice(widthArg.end) : envBody;
-          const entries = bibBody.split(/\\bibitem\s*(?:\[[^\]]*\])?\s*\{([^}]*)\}/);
           const items = [];
-          for (let idx = 1; idx < entries.length; idx += 2) {
-            const key = entries[idx].trim();
-            const content = (entries[idx + 1] || "").replace(/\s+/g, " ").trim();
+          const bibRe = /\\bibitem\s*(?:\[([^\]]*)\])?\s*\{([^}]*)\}/g;
+          const bibMatches = [...bibBody.matchAll(bibRe)];
+          for (let idx = 0; idx < bibMatches.length; idx++) {
+            const match = bibMatches[idx];
+            const optLabel = match[1]?.trim() || "";
+            const key = match[2].trim();
+            const contentStart = match.index + match[0].length;
+            const contentEnd = idx + 1 < bibMatches.length ? bibMatches[idx + 1].index : bibBody.length;
+            const content = bibBody.slice(contentStart, contentEnd).replace(/\s+/g, " ").trim();
+            const displayLabel = optLabel || String(idx + 1);
+            const parsedContent = parseInline(content, macros, 0, ctx);
+            if (ctx && key) {
+              ctx.bibEntries.set(key, { key, label: displayLabel, children: parsedContent });
+            }
             items.push({
               type: "listItem",
-              children: [{ type: "paragraph", children: [{ type: "inlineCode", value: `[${key}]` }, textNode(" "), ...parseInline(content, macros)] }]
+              bibKey: key,
+              children: [{ type: "paragraph", children: [{ type: "inlineCode", value: `[${displayLabel}]` }, textNode(" "), ...parsedContent] }]
             });
           }
           blocks.push({ type: "heading", depth: 2, children: [textNode("References")] });
           if (items.length) blocks.push({ type: "list", ordered: false, children: items });
         } else if (env === "itemize" || env === "enumerate" || env === "description") {
-          blocks.push(parseList(envBody, env === "enumerate", macros, theoremLabels, rawSource));
+          blocks.push(parseList(envBody, env === "enumerate", macros, theoremLabels, rawSource, ctx));
         } else if (env === "verbatim" || env === "lstlisting" || env === "minted") {
           let codeLang = "latex";
           if (env === "minted") {
@@ -705,11 +811,12 @@ function parseBlocks(body, macros, theoremLabels, rawSource = "") {
           }
           blocks.push({ type: "code", lang: codeLang, value: envBody.replace(/^\n|\n$/g, "") });
         } else if (env === "quote" || env === "quotation") {
-          blocks.push({ type: "blockquote", children: parseBlocks(envBody.trim(), macros, theoremLabels, rawSource) });
+          blocks.push({ type: "blockquote", children: parseBlocks(envBody.trim(), macros, theoremLabels, rawSource, ctx) });
         } else if (env === "tabular") {
           const colSpec = readGroup(envBody, skipSpaces(envBody, 0));
-          blocks.push(parseTabular(colSpec ? envBody.slice(colSpec.end) : envBody, macros));
+          blocks.push(parseTabular(colSpec ? envBody.slice(colSpec.end) : envBody, macros, ctx));
         } else if (env === "figure" || env === "figure*" || env === "table" || env === "table*" || env === "center" || env === "video") {
+          const envLabels = extractLabels(envBody);
           const captionMatch = /\\caption\s*\{/.exec(envBody);
           let caption = "";
           if (captionMatch) {
@@ -719,16 +826,45 @@ function parseBlocks(body, macros, theoremLabels, rawSource = "") {
               envBody = envBody.slice(0, captionMatch.index) + envBody.slice(capGrp.end);
             }
           }
-          blocks.push(...parseBlocks(envBody.trim(), macros, theoremLabels, rawSource));
-          if (caption) blocks.push({ type: "blockquote", children: [{ type: "paragraph", children: parseInline(`\\textbf{图/表注：} ${caption}`, macros) }] });
+          const innerBlocks = parseBlocks(envBody.trim(), macros, theoremLabels, rawSource, ctx);
+          blocks.push(...innerBlocks);
+          if (caption) {
+            const capInline = parseInline(`\\textbf{图/表注：} ${caption}`, macros, 0, ctx);
+            const capLabels = [];
+            const cleanCap = stripInlineLabels(capInline, capLabels);
+            const capNode = { type: "blockquote", children: [{ type: "paragraph", children: cleanCap }] };
+            const allLabels = [...new Set([...envLabels, ...capLabels])];
+            if (allLabels.length) {
+              capNode.labels = allLabels;
+              capNode.labelKind = env.startsWith("table") ? "table" : "figure";
+              capNode.labelTitle = caption;
+            }
+            blocks.push(capNode);
+          } else if (envLabels.length && innerBlocks.length) {
+            innerBlocks[0].labels = [...(innerBlocks[0].labels ?? []), ...envLabels];
+          }
         } else if (theoremLabels[env.toLowerCase()]) {
           const label = theoremLabels[env.toLowerCase()];
           const heading = optTitle ? `${label}（${optTitle}）` : label;
-          const inner = parseBlocks(envBody.trim(), macros, theoremLabels, rawSource);
-          blocks.push({
+          const envLabels = extractLabels(envBody);
+          const inner = parseBlocks(envBody.trim(), macros, theoremLabels, rawSource, ctx);
+          const thmNode = {
             type: "blockquote",
-            children: [{ type: "paragraph", children: [{ type: "strong", children: parseInline(heading, macros) }] }, ...inner]
-          });
+            labelKind: "theorem",
+            labelPrefix: label,
+            labelTitle: heading,
+            children: [{ type: "paragraph", children: [{ type: "strong", children: parseInline(heading, macros, 0, ctx) }] }, ...inner]
+          };
+          const innerLabels = [];
+          for (const child of inner) {
+            if (child.labels?.length) {
+              innerLabels.push(...child.labels);
+              delete child.labels;
+            }
+          }
+          const allLabels = [...new Set([...envLabels, ...innerLabels])];
+          if (allLabels.length) thmNode.labels = allLabels;
+          blocks.push(thmNode);
         } else {
           blocks.push({ type: "code", lang: "latex", value: body.slice(i, endInfo.end).trim() });
         }
@@ -772,6 +908,76 @@ function parseBlocks(body, macros, theoremLabels, rawSource = "") {
   return blocks;
 }
 
+function extractPlainText(node) {
+  if (!node) return "";
+  if (typeof node.value === "string") return node.value;
+  return Array.isArray(node.children) ? node.children.map(extractPlainText).join("") : "";
+}
+
+function collectLabeledNodes(nodes, labels) {
+  let theoremCount = 0;
+  let sectionCount = 0;
+  let figureCount = 0;
+  let tableCount = 0;
+  const visit = list => {
+    for (const node of list) {
+      if (node.labels?.length) {
+        let info;
+        if (node.type === "math") {
+          info = {
+            kind: "equation",
+            badge: node.eqNumber || `(${node.labels[0]})`,
+            header: `公式 · ${node.eqNumber || node.labels[0]}`,
+            node
+          };
+        } else if (node.labelKind === "theorem") {
+          theoremCount++;
+          const prefix = node.labelPrefix || "定理";
+          const title = node.labelTitle || `${prefix} ${theoremCount}`;
+          info = {
+            kind: "theorem",
+            badge: String(theoremCount),
+            autoBadge: `${prefix} ${theoremCount}`,
+            header: title,
+            node
+          };
+        } else if (node.labelKind === "figure" || node.labelKind === "table") {
+          const isTable = node.labelKind === "table";
+          const num = isTable ? ++tableCount : ++figureCount;
+          const badge = isTable ? `表 ${num}` : `图 ${num}`;
+          info = {
+            kind: node.labelKind,
+            badge,
+            header: badge,
+            node
+          };
+        } else if (node.type === "heading") {
+          sectionCount++;
+          const text = extractPlainText(node).trim();
+          info = {
+            kind: "heading",
+            badge: text || `§${sectionCount}`,
+            header: `章节 · ${text || sectionCount}`,
+            node
+          };
+        } else {
+          info = {
+            kind: "block",
+            badge: node.labels[0],
+            header: `引用 · ${node.labels[0]}`,
+            node
+          };
+        }
+        for (const key of node.labels) {
+          if (!labels.has(key)) labels.set(key, info);
+        }
+      }
+      if (Array.isArray(node.children)) visit(node.children);
+    }
+  };
+  visit(nodes);
+}
+
 export function parseLatexToMdast(rawText) {
   const cleaned = stripComments(rawText);
   const docStart = /\\begin\s*\{document\}/.exec(cleaned);
@@ -783,10 +989,13 @@ export function parseLatexToMdast(rawText) {
 
   const { textMacros, mathMacros, theoremLabels } = extractMacros(preamble);
   const meta = extractMeta(cleaned);
+  const ctx = { footnoteCounter: 0, footnotes: [], eqCounter: 0, bibEntries: new Map(), labels: new Map() };
   const nodes = [];
-  if (meta.title) nodes.push({ type: "heading", depth: 1, children: parseInline(meta.title, textMacros) });
+  if (meta.title) nodes.push({ type: "heading", depth: 1, children: parseInline(meta.title, textMacros, 0, ctx) });
   const subtitle = [meta.author, meta.date].filter(Boolean).join(" · ");
-  if (subtitle) nodes.push({ type: "blockquote", children: [{ type: "paragraph", children: parseInline(subtitle, textMacros) }] });
-  nodes.push(...parseBlocks(body.trim(), textMacros, theoremLabels, rawText));
-  return { children: nodes, macros: mathMacros };
+  if (subtitle) nodes.push({ type: "blockquote", children: [{ type: "paragraph", children: parseInline(subtitle, textMacros, 0, ctx) }] });
+  nodes.push(...parseBlocks(body.trim(), textMacros, theoremLabels, rawText, ctx));
+  collectLabeledNodes(nodes, ctx.labels);
+  if (ctx.footnotes.length) nodes.push(...ctx.footnotes);
+  return { children: nodes, macros: mathMacros, bibEntries: ctx.bibEntries, labels: ctx.labels };
 }

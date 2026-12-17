@@ -28,6 +28,12 @@ const lightboxStage = byId("lightbox-stage");
 const lightboxContent = byId("lightbox-content");
 const lightboxScale = byId("lightbox-scale");
 const lightboxCaption = byId("lightbox-caption");
+const refPopover = byId("ref-popover");
+const refPopoverIndex = byId("ref-popover-index");
+const refPopoverMeta = byId("ref-popover-meta");
+const refPopoverBody = byId("ref-popover-body");
+const refPopoverCopy = byId("ref-popover-copy");
+const refPopoverJump = byId("ref-popover-jump");
 const notice = byId("notice");
 const matches = new Highlight();
 const currentMatch = new Highlight();
@@ -38,6 +44,9 @@ let activeDocument;
 let blocks = [];
 let headings = [];
 let activeMacros = {};
+let peekRegistry = new Map();
+let lastFootnoteReturn = new Map();
+let popoverState = { trigger: null, entry: null, showTimer: null, hideTimer: null };
 let reading = { theme: "system", font: "sans", fontSize: 17, contentWidth: 820, outlineOpen: true, autoPromoteRecent: false, rememberProgress: false, bodyFont: "", codeFont: "" };
 let findIndex = -1;
 let noticeTimer;
@@ -703,18 +712,159 @@ function pairHtmlNodes(children) {
   return result;
 }
 
+function safeRefId(prefix, raw) {
+  const encoded = Array.from(String(raw ?? ""), ch => /[a-zA-Z0-9_-]/.test(ch) ? ch : `_${ch.codePointAt(0).toString(16)}_`).join("");
+  return `${prefix}-${encoded}`;
+}
+
+function attachLabels(target, node) {
+  if (!node?.labels?.length || !target || target.nodeType !== Node.ELEMENT_NODE) return target;
+  const labelIds = node.labels.map(k => safeRefId("label", k));
+  target.dataset.refLabels = labelIds.join(" ");
+  if (!target.id && !/^H[1-6]$/.test(target.tagName)) target.id = labelIds[0];
+  return target;
+}
+
+function findTargetElement(rawTarget) {
+  if (!rawTarget) return null;
+  let decoded = rawTarget;
+  try { decoded = decodeURIComponent(rawTarget); } catch {}
+  const byDomId = document.getElementById(decoded) || document.getElementById(rawTarget);
+  if (byDomId && article.contains(byDomId)) return byDomId;
+  for (const el of article.querySelectorAll("[data-ref-labels]")) {
+    const ids = el.dataset.refLabels.split(" ");
+    if (ids.includes(decoded) || ids.includes(rawTarget)) return el;
+  }
+  return [...article.querySelectorAll("h1, h2, h3, h4, h5, h6")].find(node =>
+    node.id === rawTarget || encodeURIComponent(node.id) === rawTarget || node.id === decoded
+  ) ?? null;
+}
+
+function jumpToTarget(targetId) {
+  const el = findTargetElement(targetId);
+  if (!el) return;
+  hideRefPopover(true);
+  el.scrollIntoView({ behavior: "smooth", block: "center" });
+  el.classList.remove("ref-target-flash");
+  void el.offsetWidth;
+  el.classList.add("ref-target-flash");
+  setTimeout(() => el.classList.remove("ref-target-flash"), 1600);
+}
+
+const copyIconPaths = [
+  "M5.8 5.8H12.2A1.3 1.3 0 0 1 13.5 7.1V12.2A1.3 1.3 0 0 1 12.2 13.5H5.8A1.3 1.3 0 0 1 4.5 12.2V7.1A1.3 1.3 0 0 1 5.8 5.8Z",
+  "M10.5 4.5V3.6A1.1 1.1 0 0 0 9.4 2.5H3.6A1.1 1.1 0 0 0 2.5 3.6V9.4A1.1 1.1 0 0 0 3.6 10.5H4.5"
+];
+const copiedIconPaths = ["M3.2 8.5L6.5 11.8L12.8 4.6"];
+const jumpIconPaths = ["M4.5 4.5L11.5 11.5", "M11.5 6.2V11.5H6.2"];
+
+function setPopoverCopyIcon(copied) {
+  refPopoverCopy.classList.toggle("is-copied", copied);
+  refPopoverCopy.replaceChildren(iconSvg(copied ? copiedIconPaths : copyIconPaths), element("span", "", copied ? "已复制" : "复制"));
+}
+setPopoverCopyIcon(false);
+refPopoverJump.replaceChildren(iconSvg(jumpIconPaths), element("span", "", "定位"));
+
+function positionRefPopover(trigger) {
+  const rect = trigger.getBoundingClientRect();
+  const popRect = refPopover.getBoundingClientRect();
+  const margin = 14;
+  const gap = 10;
+  const outlineVisible = !outlineShell.hidden && !outlineCard.hidden && window.innerWidth > 960;
+  const rightBound = outlineVisible ? Math.min(window.innerWidth - margin, outlineCard.getBoundingClientRect().left - 12) : window.innerWidth - margin;
+
+  let top = rect.top - popRect.height - gap;
+  let placement = "top";
+  if (top < margin) {
+    top = rect.bottom + gap;
+    placement = "bottom";
+  }
+  top = Math.max(margin, Math.min(top, window.innerHeight - popRect.height - margin));
+
+  const triggerCenterX = rect.left + rect.width / 2;
+  let left = triggerCenterX - popRect.width / 2;
+  const maxLeft = Math.max(margin, rightBound - popRect.width);
+  left = Math.max(margin, Math.min(left, maxLeft));
+
+  const beakX = Math.round(Math.max(18, Math.min(popRect.width - 18, triggerCenterX - left)));
+  refPopover.dataset.placement = placement;
+  refPopover.style.setProperty("--beak-x", `${beakX}px`);
+  refPopover.style.left = `${Math.round(left)}px`;
+  refPopover.style.top = `${Math.round(top)}px`;
+}
+
+function showRefPopover(trigger) {
+  clearTimeout(popoverState.showTimer);
+  clearTimeout(popoverState.hideTimer);
+  const key = trigger?.dataset?.peek;
+  const entry = key ? peekRegistry.get(key) : null;
+  if (!entry) return;
+
+  if (popoverState.trigger && popoverState.trigger !== trigger) {
+    popoverState.trigger.classList.remove("is-active");
+  }
+  popoverState.trigger = trigger;
+  popoverState.entry = entry;
+  trigger.classList.add("is-active");
+
+  refPopover.dataset.kind = entry.kind || "footnote";
+  refPopoverIndex.textContent = entry.index || "";
+  refPopoverIndex.hidden = !entry.index;
+  refPopoverMeta.textContent = entry.meta || "";
+  refPopover.classList.toggle("is-wide", Boolean(entry.wide));
+  refPopoverJump.hidden = !entry.targetId;
+  setPopoverCopyIcon(false);
+  refPopoverBody.replaceChildren(entry.renderBody());
+  refPopoverBody.scrollTop = 0;
+
+  refPopover.hidden = false;
+  refPopover.classList.remove("is-visible");
+  positionRefPopover(trigger);
+  requestAnimationFrame(() => {
+    if (popoverState.trigger === trigger && !refPopover.hidden) {
+      positionRefPopover(trigger);
+      refPopover.classList.add("is-visible");
+    }
+  });
+}
+
+function scheduleRefPopoverShow(trigger) {
+  clearTimeout(popoverState.hideTimer);
+  if (!refPopover.hidden && popoverState.trigger === trigger) return;
+  const delay = refPopover.hidden ? 115 : 0;
+  clearTimeout(popoverState.showTimer);
+  popoverState.showTimer = setTimeout(() => showRefPopover(trigger), delay);
+}
+
+function hideRefPopover(immediate = false) {
+  clearTimeout(popoverState.showTimer);
+  clearTimeout(popoverState.hideTimer);
+  const closeNow = () => {
+    popoverState.trigger?.classList.remove("is-active");
+    refPopover.classList.remove("is-visible");
+    refPopover.hidden = true;
+    popoverState.trigger = null;
+    popoverState.entry = null;
+  };
+  if (immediate) {
+    closeNow();
+    return;
+  }
+  popoverState.hideTimer = setTimeout(closeNow, 190);
+}
+
 function renderNode(node, definitions) {
   const render = child => renderNode(child, definitions);
   const wrap = (tag, children = node.children) => {
     const target = element(tag);
     target.append(...children.map(render));
-    return target;
+    return attachLabels(target, node);
   };
   switch (node.type) {
     case "text": return document.createTextNode(node.value);
     case "paragraph":
       return node.children.length === 1 && node.children[0].type === "bracketMath" ?
-        render({ ...node.children[0], type: "math" }) : wrap("p");
+        render({ ...node.children[0], type: "math", labels: node.labels }) : wrap("p");
     case "heading": return wrap(`h${node.depth}`);
     case "strong": return wrap("strong");
     case "emphasis": return wrap("em");
@@ -722,14 +872,21 @@ function renderNode(node, definitions) {
     case "break": return element("br");
     case "thematicBreak": return element("hr");
     case "inlineCode": return element("code", "", node.value);
-    case "code": return renderCode(node);
+    case "code": return attachLabels(renderCode(node), node);
     case "inlineMath":
     case "bracketMath":
     case "math": {
       const block = node.type === "math";
       const target = element(block ? "div" : "span", block ? "math-display" : "math-inline");
-      katex.render(node.value, target, { displayMode: block, throwOnError: false, strict: false, trust: false, macros: { ...activeMacros } });
-      return target;
+      if (block && node.eqNumber) {
+        target.classList.add("has-eq-num");
+        const body = element("span", "math-body");
+        katex.render(node.value, body, { displayMode: true, throwOnError: false, strict: false, trust: false, macros: { ...activeMacros } });
+        target.append(body, element("span", "math-eq-num", node.eqNumber));
+      } else {
+        katex.render(node.value, target, { displayMode: block, throwOnError: false, strict: false, trust: false, macros: { ...activeMacros } });
+      }
+      return attachLabels(target, node);
     }
     case "list": {
       const list = wrap(node.ordered ? "ol" : "ul");
@@ -738,6 +895,10 @@ function renderNode(node, definitions) {
     }
     case "listItem": {
       const item = wrap("li");
+      if (node.bibKey) {
+        item.id = safeRefId("bib", node.bibKey);
+        item.classList.add("bib-item");
+      }
       if (node.checked === null || node.checked === undefined) return item;
       item.className = "task-item";
       const checkbox = element("input");
@@ -746,6 +907,67 @@ function renderNode(node, definitions) {
       checkbox.disabled = true;
       item.prepend(checkbox);
       return item;
+    }
+    case "footnoteReference": {
+      if (!node._peekKey) return document.createTextNode(`[^${node.label || node.identifier || ""}]`);
+      const sup = element("sup", "ref-sup");
+      const link = element("a", "ref-badge is-footnote", String(node._fnNumber));
+      if (node._fnRefId) link.id = node._fnRefId;
+      link.href = `#${node._fnTargetId}`;
+      link.dataset.peek = node._peekKey;
+      link.dataset.targetId = node._fnTargetId;
+      link.setAttribute("aria-label", `脚注 ${node._fnNumber}`);
+      sup.append(link);
+      return sup;
+    }
+    case "citationReference": {
+      if (!node._peekKey) {
+        const suffix = node.note ? `, ${node.note}` : "";
+        return element("code", "ref-unresolved", `[${node.keys.join(", ")}${suffix}]`);
+      }
+      const link = element("a", "ref-badge is-cite", node._resolvedLabel);
+      link.href = `#${node._targetId}`;
+      link.dataset.peek = node._peekKey;
+      link.dataset.targetId = node._targetId;
+      link.setAttribute("aria-label", `参考文献 ${node._resolvedLabel}`);
+      return link;
+    }
+    case "crossReference": {
+      if (!node._peekKey) {
+        return element("code", "ref-unresolved", node.cmd === "eqref" ? `(${node.key})` : node.key);
+      }
+      const link = element("a", "ref-badge is-xref", node._resolvedLabel);
+      link.href = `#${node._targetId}`;
+      link.dataset.peek = node._peekKey;
+      link.dataset.targetId = node._targetId;
+      link.setAttribute("aria-label", `交叉引用 ${node._resolvedLabel}`);
+      return link;
+    }
+    case "footnoteSection": {
+      const section = element("section", "footnotes-section");
+      section.setAttribute("aria-label", "脚注");
+      section.append(element("div", "footnotes-title", "脚注"));
+      const list = element("ol", "footnotes-list");
+      for (const item of node.items) {
+        const li = element("li", "footnote-item");
+        li.id = item.targetId;
+        const body = element("div", "footnote-body");
+        for (const child of item.def.children) body.append(render(child));
+        if (item.refIds.length > 0) {
+          const back = element("a", "footnote-backref", "↩");
+          back.href = `#${item.refIds[0]}`;
+          back.dataset.fnBack = item.targetId;
+          back.title = "返回正文引用处";
+          back.setAttribute("aria-label", "返回正文引用处");
+          const lastPara = body.lastElementChild?.tagName === "P" ? body.lastElementChild : null;
+          if (lastPara) lastPara.append(" ", back);
+          else body.append(back);
+        }
+        li.append(body);
+        list.append(li);
+      }
+      section.append(list);
+      return section;
     }
     case "blockquote": {
       const first = node.children[0];
@@ -761,7 +983,7 @@ function renderNode(node, definitions) {
       const rest = text.slice(marker[0].length);
       const children = [...(rest ? [{ type: "text", value: rest }] : []), ...first.children.slice(1)];
       alert.append(heading, ...(children.length ? [wrap("p", children)] : []), ...node.children.slice(1).map(render));
-      return alert;
+      return attachLabels(alert, node);
     }
     case "table": {
       const wrapper = element("div", "table-scroll");
@@ -845,11 +1067,19 @@ function renderDocument(incoming, live, savedProgress) {
   manuscript.hidden = false;
 
   const isLatex = incoming.format === "latex";
+  if (!live) {
+    hideRefPopover(true);
+    lastFootnoteReturn = new Map();
+  }
   let nodes;
+  let bibEntries = new Map();
+  let latexLabels = new Map();
   if (isLatex) {
     const parsed = parseLatexToMdast(incoming.text);
     nodes = parsed.children;
     activeMacros = parsed.macros;
+    bibEntries = parsed.bibEntries ?? new Map();
+    latexLabels = parsed.labels ?? new Map();
   } else {
     nodes = fromMarkdown(incoming.text, parseOptions).children;
     activeMacros = {};
@@ -873,8 +1103,165 @@ function renderDocument(incoming, live, savedProgress) {
     prepareNodes(nodes);
     nodes = pairHtmlNodes(nodes);
   }
+
+  const footnoteDefs = new Map();
+  for (const node of nodes) {
+    if (node.type === "footnoteDefinition" && node.identifier) {
+      const key = String(node.identifier).toLowerCase();
+      if (!footnoteDefs.has(key)) footnoteDefs.set(key, node);
+    }
+  }
+  const orderedFootnotes = [];
+  const fnMetaByKey = new Map();
+  const nextPeekRegistry = new Map();
+
+  const registerFootnote = idKey => {
+    if (fnMetaByKey.has(idKey)) return fnMetaByKey.get(idKey);
+    const def = footnoteDefs.get(idKey);
+    if (!def) return null;
+    const num = orderedFootnotes.length + 1;
+    const targetId = safeRefId("fn", idKey);
+    const meta = { key: idKey, num, def, targetId, refIds: [] };
+    fnMetaByKey.set(idKey, meta);
+    orderedFootnotes.push(meta);
+    return meta;
+  };
+
+  function resolveReferences(tree) {
+    for (const node of tree) {
+      if (node.type === "footnoteDefinition") continue;
+      if (node.type === "footnoteReference" && node.identifier) {
+        const idKey = String(node.identifier).toLowerCase();
+        const meta = registerFootnote(idKey);
+        if (meta) {
+          const refId = safeRefId("fnref", `${idKey}-${meta.refIds.length + 1}`);
+          meta.refIds.push(refId);
+          node._fnNumber = meta.num;
+          node._fnRefId = refId;
+          node._fnTargetId = meta.targetId;
+          node._peekKey = `fn:${idKey}`;
+        }
+      } else if (node.type === "citationReference" && node.keys?.length) {
+        const matched = node.keys.map(k => bibEntries.get(k)).filter(Boolean);
+        if (matched.length) {
+          const labels = matched.map(entry => entry.label).join(", ");
+          const suffix = node.note ? `, ${node.note}` : "";
+          const peekKey = `cite:${node.keys.join(",")}${node.note ? `|${node.note}` : ""}`;
+          node._resolvedLabel = `[${labels}${suffix}]`;
+          node._peekKey = peekKey;
+          node._targetId = safeRefId("bib", matched[0].key);
+          if (!nextPeekRegistry.has(peekKey)) {
+            const single = matched.length === 1;
+            nextPeekRegistry.set(peekKey, {
+              kind: "cite",
+              index: single ? `[${matched[0].label}]` : "",
+              meta: single ? (node.note ? `参考文献 (${node.note})` : "参考文献") : `参考文献 ${matched.length} 篇`,
+              targetId: node._targetId,
+              wide: false,
+              renderBody: () => {
+                const frag = document.createDocumentFragment();
+                if (single) {
+                  const p = element("p");
+                  p.append(...matched[0].children.map(c => renderNode(c, definitions)));
+                  frag.append(p);
+                } else {
+                  for (const entry of matched) {
+                    const row = element("div", "ref-popover-entry");
+                    const p = element("p");
+                    p.append(element("span", "ref-entry-tag", `[${entry.label}]`), " ", ...entry.children.map(c => renderNode(c, definitions)));
+                    row.append(p);
+                    frag.append(row);
+                  }
+                }
+                if (!single && node.note) frag.append(element("div", "ref-popover-note", node.note));
+                return frag;
+              },
+              getCopyText: () => matched.map(entry => `[${entry.label}] ${extractBlockText({ children: entry.children }).trim()}`).join("\n")
+            });
+          }
+        }
+      } else if (node.type === "crossReference" && node.key) {
+        const info = latexLabels.get(node.key);
+        if (info) {
+          const peekKey = `xref:${node.key}`;
+          const targetId = safeRefId("label", node.key);
+          node._resolvedLabel = node.cmd === "autoref" && info.autoBadge
+            ? info.autoBadge
+            : node.cmd === "eqref" && info.kind !== "equation" ? `(${info.badge})` : info.badge;
+          node._peekKey = peekKey;
+          node._targetId = targetId;
+          if (!nextPeekRegistry.has(peekKey)) {
+            const metaText = info.kind === "equation" ? `公式 ${info.badge}`
+              : info.kind === "theorem" ? "定理"
+              : info.kind === "heading" ? "章节"
+              : info.kind === "table" ? "表格"
+              : info.kind === "figure" ? "图表" : "引用";
+            nextPeekRegistry.set(peekKey, {
+              kind: "xref",
+              index: "",
+              meta: metaText,
+              targetId,
+              wide: info.kind === "equation" || info.kind === "theorem",
+              renderBody: () => {
+                const frag = document.createDocumentFragment();
+                if (info.kind === "equation") {
+                  const mathBox = element("div", "math-display");
+                  katex.render(info.node.value, mathBox, { displayMode: true, throwOnError: false, strict: false, trust: false, macros: { ...activeMacros } });
+                  frag.append(mathBox);
+                } else if (info.kind === "heading") {
+                  const titleEl = element("div", "ref-popover-heading", info.badge);
+                  frag.append(titleEl);
+                  const domHeading = findTargetElement(targetId);
+                  const nextSibling = domHeading?.nextElementSibling;
+                  if (nextSibling && !/^H[1-6]$/.test(nextSibling.tagName)) {
+                    const snippet = nextSibling.textContent.trim();
+                    if (snippet) frag.append(element("p", "ref-popover-snippet", snippet.length > 220 ? `${snippet.slice(0, 220)}…` : snippet));
+                  }
+                } else {
+                  const rendered = renderNode({ ...info.node, labels: undefined }, definitions);
+                  frag.append(rendered);
+                }
+                return frag;
+              },
+              getCopyText: () => info.kind === "equation" ? info.node.value : extractBlockText(info.node).trim()
+            });
+          }
+        }
+      }
+      if (Array.isArray(node.children)) resolveReferences(node.children);
+    }
+  }
+  resolveReferences(nodes);
+  for (const idKey of footnoteDefs.keys()) registerFootnote(idKey);
+  for (const meta of orderedFootnotes) {
+    const rawName = meta.def.label && meta.def.label !== String(meta.num) ? meta.def.label : "";
+    nextPeekRegistry.set(`fn:${meta.key}`, {
+      kind: "footnote",
+      index: String(meta.num),
+      meta: rawName ? `脚注 ${rawName}` : "脚注",
+      targetId: meta.targetId,
+      wide: false,
+      renderBody: () => {
+        const frag = document.createDocumentFragment();
+        for (const child of meta.def.children) frag.append(renderNode(child, definitions));
+        return frag;
+      },
+      getCopyText: () => extractBlockText(meta.def).trim()
+    });
+  }
+  peekRegistry = nextPeekRegistry;
+  if (!refPopover.hidden && popoverState.trigger) {
+    const activeKey = popoverState.trigger.dataset.peek;
+    if (!activeKey || !peekRegistry.has(activeKey) || !popoverState.trigger.isConnected) hideRefPopover(true);
+    else showRefPopover(popoverState.trigger);
+  }
+
+  const flowNodes = nodes.filter(node => node.type !== "definition" && node.type !== "footnoteDefinition");
+  if (orderedFootnotes.length > 0) {
+    flowNodes.push({ type: "footnoteSection", items: orderedFootnotes });
+  }
   const macroSignature = isLatex ? JSON.stringify(activeMacros) : "";
-  const next = nodes.filter(node => node.type !== "definition").map(node => ({
+  const next = flowNodes.map(node => ({
     node,
     line: node.position?.start?.line,
     signature: macroSignature + JSON.stringify(node, (key, value) => {
@@ -1053,6 +1440,7 @@ function refreshActiveHeading() {
 }
 
 manuscript.addEventListener("scroll", () => {
+  if (!refPopover.hidden) hideRefPopover(true);
   if (handledScrollEpoch !== scrollEpoch) {
     handledScrollEpoch = scrollEpoch;
   } else if (anchorSession) {
@@ -1277,18 +1665,79 @@ document.addEventListener("click", event => {
   const target = anchor.getAttribute("href");
   if (!target) return;
   event.preventDefault();
+  if (anchor.dataset.peek && anchor.dataset.targetId) {
+    if (anchor.id && anchor.classList.contains("is-footnote")) {
+      lastFootnoteReturn.set(anchor.dataset.targetId, anchor.id);
+    }
+    jumpToTarget(anchor.dataset.targetId);
+    return;
+  }
+  if (anchor.dataset.fnBack) {
+    const returnId = lastFootnoteReturn.get(anchor.dataset.fnBack) || target.slice(1);
+    jumpToTarget(returnId);
+    return;
+  }
   if (target.startsWith("#")) {
-    const heading = [...article.querySelectorAll("h1, h2, h3, h4, h5, h6")].find(node =>
-      node.id === target.slice(1) || encodeURIComponent(node.id) === target.slice(1));
-    heading?.scrollIntoView({ block: "start" });
-    if (window.innerWidth <= 920) setOutlineOpen(false);
+    const dest = findTargetElement(target.slice(1));
+    if (dest) {
+      hideRefPopover(true);
+      dest.scrollIntoView({ block: "start" });
+      if (window.innerWidth <= 920) setOutlineOpen(false);
+    }
     return;
   }
   send("externalLink", { url: anchor.href });
 });
 
+article.addEventListener("pointerover", event => {
+  const badge = event.target.closest(".ref-badge[data-peek]");
+  if (badge && article.contains(badge)) scheduleRefPopoverShow(badge);
+});
+article.addEventListener("pointerout", event => {
+  const badge = event.target.closest(".ref-badge[data-peek]");
+  if (!badge) return;
+  const nextTarget = event.relatedTarget;
+  if (nextTarget && (badge.contains(nextTarget) || refPopover.contains(nextTarget))) return;
+  hideRefPopover();
+});
+article.addEventListener("focusin", event => {
+  const badge = event.target.closest(".ref-badge[data-peek]");
+  if (badge) showRefPopover(badge);
+});
+article.addEventListener("focusout", event => {
+  const badge = event.target.closest(".ref-badge[data-peek]");
+  if (!badge) return;
+  if (event.relatedTarget && refPopover.contains(event.relatedTarget)) return;
+  hideRefPopover();
+});
+refPopover.addEventListener("pointerenter", () => clearTimeout(popoverState.hideTimer));
+refPopover.addEventListener("pointerleave", event => {
+  if (event.relatedTarget && popoverState.trigger?.contains(event.relatedTarget)) return;
+  hideRefPopover();
+});
+refPopoverJump.addEventListener("click", () => {
+  const targetId = popoverState.entry?.targetId;
+  if (!targetId) return;
+  if (popoverState.trigger?.id && popoverState.trigger.classList.contains("is-footnote")) {
+    lastFootnoteReturn.set(targetId, popoverState.trigger.id);
+  }
+  jumpToTarget(targetId);
+});
+refPopoverCopy.addEventListener("click", async () => {
+  const text = popoverState.entry?.getCopyText?.();
+  if (!text) return;
+  try {
+    await navigator.clipboard.writeText(text);
+    setPopoverCopyIcon(true);
+    setTimeout(() => setPopoverCopyIcon(false), 1400);
+  } catch {
+    showNotice("无法访问剪贴板");
+  }
+});
+
 document.addEventListener("keydown", event => {
   if (event.key === "Escape") {
+    hideRefPopover(true);
     if (lightbox.open) lightbox.close();
     for (const panel of Object.values(panels)) panel.close();
   }
@@ -1372,7 +1821,10 @@ lightboxStage.addEventListener("dblclick", () => {
 });
 
 window.addEventListener("pagehide", saveReadingProgress);
-window.addEventListener("resize", syncOutlineLayout);
+window.addEventListener("resize", () => {
+  syncOutlineLayout();
+  if (!refPopover.hidden) hideRefPopover(true);
+});
 
 for (const rail of document.querySelectorAll(".resize-rail")) {
   const direction = Number(rail.dataset.resize);
@@ -1432,11 +1884,14 @@ bridge.addEventListener("message", event => {
     case "document": renderDocument(message.document, message.live, message.progress); break;
     case "refreshMedia": refreshMedia(message.tick, message.paths); break;
     case "home":
+      hideRefPopover(true);
       stopAnchorSession();
       saveReadingProgress();
       activeDocument = undefined;
       blocks = [];
       headings = [];
+      peekRegistry = new Map();
+      lastFootnoteReturn = new Map();
       article.replaceChildren();
       manuscript.hidden = true;
       outlineShell.hidden = true;

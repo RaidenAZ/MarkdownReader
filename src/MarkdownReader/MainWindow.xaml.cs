@@ -90,6 +90,7 @@ public partial class MainWindow : FluentWindow
             core.Settings.AreHostObjectsAllowed = false;
             core.Settings.AreDefaultScriptDialogsEnabled = false;
             core.Settings.AreBrowserAcceleratorKeysEnabled = false;
+            core.Settings.IsStatusBarEnabled = false;
             core.SetVirtualHostNameToFolderMapping("folio.local", System.IO.Path.Combine(AppContext.BaseDirectory, "Assets", "Web"),
                 CoreWebView2HostResourceAccessKind.Deny);
             core.NavigationStarting += (_, navigation) => navigation.Cancel = navigation.Uri.Split('#')[0] != CanvasUrl;
