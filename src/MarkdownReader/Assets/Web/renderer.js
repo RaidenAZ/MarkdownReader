@@ -48,6 +48,7 @@ let peekRegistry = new Map();
 let lastFootnoteReturn = new Map();
 let popoverState = { trigger: null, entry: null, showTimer: null, hideTimer: null };
 let reading = { theme: "system", font: "sans", fontSize: 17, contentWidth: 820, outlineOpen: true, autoPromoteRecent: false, rememberProgress: false, bodyFont: "", codeFont: "" };
+let activeAccent;
 let findIndex = -1;
 let noticeTimer;
 let widthToastTimer;
@@ -1547,11 +1548,16 @@ function syncFontSelect(select, value) {
   select.value = target;
 }
 
-function applySettings(settings, dark) {
+function applySettings(settings, dark, accent) {
   reading = { contentWidth: 820, outlineOpen: true, autoPromoteRecent: false, rememberProgress: false, bodyFont: "", codeFont: "", ...settings };
   const root = document.documentElement;
   const themeChanged = root.dataset.theme !== (dark ? "dark" : "light");
   root.dataset.theme = dark ? "dark" : "light";
+  if (accent) activeAccent = accent;
+  const palette = dark ? activeAccent?.dark : activeAccent?.light;
+  if (palette?.text) root.style.setProperty("--ui-accent-text", palette.text);
+  if (palette?.fill) root.style.setProperty("--ui-accent", palette.fill);
+  if (palette?.onFill) root.style.setProperty("--ui-on-accent", palette.onFill);
   root.dataset.font = reading.font;
   const fullWidth = reading.contentWidth === 0;
   root.dataset.fullwidth = String(fullWidth);
@@ -1878,7 +1884,7 @@ bridge.addEventListener("message", event => {
   const message = event.data;
   switch (message.type) {
     case "fonts": populateFonts(message.fonts); break;
-    case "settings": applySettings(message.reading, message.dark); break;
+    case "settings": applySettings(message.reading, message.dark, message.accent); break;
     case "panel": showPanel(message.panel); break;
     case "error": showNotice(message.message); break;
     case "document": renderDocument(message.document, message.live, message.progress); break;

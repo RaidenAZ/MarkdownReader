@@ -9,6 +9,9 @@
   --rule: rgb(15 23 42 / 8%);
   --rule-strong: rgb(15 23 42 / 14%);
   --accent: #2563eb;
+  --ui-accent: #2563eb;
+  --ui-accent-text: #2563eb;
+  --ui-on-accent: #ffffff;
   --jade: #0d9488;
   --well: rgb(15 23 42 / 3.6%);
   --hover: rgb(15 23 42 / 6%);
@@ -49,6 +52,9 @@
   --rule: rgb(255 255 255 / 8%);
   --rule-strong: rgb(255 255 255 / 14%);
   --accent: #60a5fa;
+  --ui-accent: #60a5fa;
+  --ui-accent-text: #60a5fa;
+  --ui-on-accent: #111318;
   --jade: #2dd4bf;
   --well: rgb(255 255 255 / 4.2%);
   --hover: rgb(255 255 255 / 8%);
@@ -269,7 +275,7 @@ a { color: var(--accent); text-decoration-thickness: 1px; text-underline-offset:
   width: 2.5px;
   height: 84px;
   border-radius: 99px;
-  background: linear-gradient(180deg, transparent 0%, var(--accent) 20%, var(--accent) 80%, transparent 100%);
+  background: linear-gradient(180deg, transparent 0%, var(--ui-accent) 20%, var(--ui-accent) 80%, transparent 100%);
   opacity: 0;
   transition: width .16s ease, height .18s ease, background .18s ease, opacity .18s ease;
 }
@@ -430,7 +436,7 @@ code { font-family: var(--mono); font-size: .86em; }
   cursor: pointer;
 }
 .code-tool:hover { background: var(--hover); color: var(--ink); }
-.code-tool[aria-pressed="true"] { color: var(--accent); background: color-mix(in srgb, var(--accent) 12%, transparent); }
+.code-tool[aria-pressed="true"] { color: var(--ui-accent-text); background: color-mix(in srgb, var(--ui-accent) 12%, transparent); }
 .code-tool.is-copied { color: var(--jade); }
 .code-block pre {
   margin: 0;
@@ -921,7 +927,7 @@ code { font-family: var(--mono); font-size: .86em; }
   bottom: 7px;
   width: 2.5px;
   border-radius: 99px;
-  background: var(--accent);
+  background: var(--ui-accent);
 }
 
 #width-toast {
@@ -1019,14 +1025,14 @@ dialog {
 }
 #body-font { margin-top: 6px; }
 .font-select:hover { border-color: color-mix(in srgb, var(--ink) 22%, transparent); }
-.font-select:focus-visible { border-color: var(--accent); }
+.font-select:focus-visible { border-color: var(--ui-accent); }
 .font-select option, .font-select optgroup {
   background: var(--panel-solid);
   color: var(--ink);
 }
 .font-size-row { display: grid; grid-template-columns: auto minmax(0, 1fr) 28px; gap: 8px; align-items: center; margin-block: 12px 4px; }
 .font-size-row label { color: var(--muted); font-size: 12px; }
-.font-size-row input { accent-color: var(--accent); }
+.font-size-row input { accent-color: var(--ui-accent); }
 .switch-row {
   display: flex;
   align-items: center;
@@ -1058,12 +1064,12 @@ dialog {
   transition: transform .16s cubic-bezier(.2, .8, .2, 1), background .16s ease;
 }
 .toggle-switch[aria-checked="true"] {
-  background: var(--accent);
-  border-color: var(--accent);
+  background: var(--ui-accent);
+  border-color: var(--ui-accent);
 }
 .toggle-switch[aria-checked="true"] i {
   transform: translateX(16px);
-  background: #fff;
+  background: var(--ui-on-accent);
 }
 ::highlight(folio-find) { background: var(--find); }
 ::highlight(folio-current) { background: var(--find-current); }

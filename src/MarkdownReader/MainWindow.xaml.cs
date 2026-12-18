@@ -6,6 +6,7 @@ using System.Text.Json.Serialization;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
+using System.Windows.Interop;
 using System.Windows.Markup;
 using System.Windows.Media;
 using System.Windows.Media.Animation;
@@ -23,12 +24,16 @@ public partial class MainWindow : FluentWindow
 {
     private const string CanvasUrl = "https://folio.local/index.html";
     private const string MediaUrl = "https://media.folio.local/image";
+    private const int WmSettingChange = 0x001A;
+    private const int WmDwmColorizationColorChanged = 0x0320;
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
     private static readonly HashSet<string> ImageTypes = new(StringComparer.OrdinalIgnoreCase)
         { ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".bmp", ".ico", ".avif" };
     private readonly PortableStateService storage = new();
+    private readonly SystemAccentService accentService = new();
     private readonly PortableState state;
     private readonly string? startupPath;
+    private HwndSource? windowSource;
     private LiveFileWatcherService? documentWatcher;
     private LiveFileWatcherService? workspaceWatcher;
     private LiveFileWatcherService? mediaWatcher;
@@ -77,6 +82,12 @@ public partial class MainWindow : FluentWindow
     {
         Loaded -= InitializeWindow;
         ApplicationThemeManager.Changed += OnThemeChanged;
+        accentService.Changed += OnSystemAccentChanged;
+        if (PresentationSource.FromVisual(this) is HwndSource source)
+        {
+            windowSource = source;
+            windowSource.AddHook(OnWindowMessage);
+        }
         if (state.Reading.Theme == "system")
             _ = Dispatcher.InvokeAsync(SyncSystemThemeWatcher, DispatcherPriority.Loaded);
 
@@ -137,6 +148,7 @@ public partial class MainWindow : FluentWindow
         try
         {
             ApplicationThemeManager.Apply(theme);
+            ApplicationAccentColorManager.Apply(accentService.Current.Base, theme);
         }
         finally
         {
@@ -145,10 +157,50 @@ public partial class MainWindow : FluentWindow
         UpdateTheme(theme);
     }
 
+    private void ApplyAccentToWpf(ApplicationTheme theme)
+    {
+        applyingTheme = true;
+        try
+        {
+            ApplicationAccentColorManager.Apply(accentService.Current.Base, theme);
+        }
+        finally
+        {
+            applyingTheme = false;
+        }
+    }
+
+    private void OnSystemAccentChanged(SystemAccentPalette palette)
+    {
+        _ = Dispatcher.InvokeAsync(() =>
+        {
+            ApplyAccentToWpf(ApplicationThemeManager.GetAppTheme());
+            SendSettings();
+        });
+    }
+
+    private IntPtr OnWindowMessage(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
+    {
+        if (msg == WmDwmColorizationColorChanged)
+        {
+            accentService.Refresh();
+        }
+        else if (msg == WmSettingChange)
+        {
+            var setting = lParam != IntPtr.Zero ? Marshal.PtrToStringUni(lParam) : null;
+            if (setting is null or "ImmersiveColorSet")
+                accentService.Refresh();
+        }
+        return IntPtr.Zero;
+    }
+
     private void OnThemeChanged(ApplicationTheme theme, Color accent)
     {
         if (!applyingTheme)
+        {
+            ApplyAccentToWpf(theme);
             UpdateTheme(theme);
+        }
     }
 
     private void UpdateTheme(ApplicationTheme theme)
@@ -182,12 +234,21 @@ public partial class MainWindow : FluentWindow
             Canvas.CoreWebView2.PostWebMessageAsJson(JsonSerializer.Serialize(message, Json));
     }
 
-    private void SendSettings() => Send(new
+    private void SendSettings()
     {
-        type = "settings",
-        reading = state.Reading,
-        dark = ApplicationThemeManager.GetAppTheme() == ApplicationTheme.Dark
-    });
+        var palette = accentService.Current;
+        Send(new
+        {
+            type = "settings",
+            reading = state.Reading,
+            dark = ApplicationThemeManager.GetAppTheme() == ApplicationTheme.Dark,
+            accent = new
+            {
+                light = palette.Light,
+                dark = palette.Dark
+            }
+        });
+    }
 
     private async void ReceiveMessage(object? sender, CoreWebView2WebMessageReceivedEventArgs args)
     {
@@ -916,6 +977,10 @@ public partial class MainWindow : FluentWindow
         documentRequest++;
         workspaceRequest++;
         canvasReady = false;
+        windowSource?.RemoveHook(OnWindowMessage);
+        windowSource = null;
+        accentService.Changed -= OnSystemAccentChanged;
+        accentService.Dispose();
         ApplicationThemeManager.Changed -= OnThemeChanged;
         documentWatcher?.Dispose();
         workspaceWatcher?.Dispose();
