@@ -248,10 +248,34 @@ function refreshMermaidDiagrams() {
   }
 }
 
+function createCodeToolbar(items) {
+  const toolbar = element("div", "code-toolbar");
+  const tray = element("div", "code-toolbar-items");
+  const inner = element("div", "code-toolbar-inner");
+  inner.append(...items);
+  tray.append(inner);
+
+  const dockToggle = element("button", "code-tool code-dock-toggle");
+  dockToggle.type = "button";
+  dockToggle.title = "贴边收起工具栏";
+  dockToggle.setAttribute("aria-label", dockToggle.title);
+  dockToggle.setAttribute("aria-expanded", "true");
+  dockToggle.append(iconSvg(["M6.2 4.2L10 8L6.2 11.8"]));
+  dockToggle.addEventListener("click", event => {
+    const docked = toolbar.classList.toggle("is-docked");
+    dockToggle.title = docked ? "展开工具栏" : "贴边收起工具栏";
+    dockToggle.setAttribute("aria-label", dockToggle.title);
+    dockToggle.setAttribute("aria-expanded", String(!docked));
+    if (event.detail > 0) dockToggle.blur();
+  });
+
+  toolbar.append(tray, dockToggle);
+  return { toolbar, inner };
+}
+
 function renderMermaid(source) {
   const frame = element("div", "mermaid-block");
   frame.dataset.mermaidSource = source;
-  const toolbar = element("div", "code-toolbar");
   const langTag = element("span", "code-lang", "Mermaid");
 
   const copy = element("button", "code-tool");
@@ -305,7 +329,7 @@ function renderMermaid(source) {
   const pre = element("pre", "mermaid-source");
   pre.append(element("code", "", source));
 
-  toolbar.append(langTag, element("i", "code-tool-sep"), sourceToggle, copy, zoom);
+  const { toolbar } = createCodeToolbar([langTag, element("i", "code-tool-sep"), sourceToggle, copy, zoom]);
   frame.append(toolbar, status, canvas, pre);
   queueMicrotask(() => renderMermaidCanvas(frame, source));
   return frame;
@@ -330,7 +354,6 @@ function renderCode(block) {
   if (rawLabel === "mermaid") return renderMermaid(block.value);
 
   const frame = element("div", "code-block");
-  const toolbar = element("div", "code-toolbar");
   const label = (block.lang || "").toLowerCase();
   const language = aliases.get(label) ?? label;
   const langName = languageLabels.get(language) ?? (block.lang ? block.lang : "Plain");
@@ -374,7 +397,7 @@ function renderCode(block) {
       showNotice("无法访问剪贴板");
     }
   });
-  toolbar.append(langTag, element("i", "code-tool-sep"), copy, wrapToggle);
+  const { toolbar, inner: toolbarInner } = createCodeToolbar([langTag, element("i", "code-tool-sep"), copy, wrapToggle]);
   pre.append(code);
   frame.append(toolbar, pre);
 
@@ -398,7 +421,7 @@ function renderCode(block) {
     const toggleFold = () => syncFold(!frame.classList.contains("is-collapsed"));
     foldToggle.addEventListener("click", toggleFold);
     expandBar.addEventListener("click", toggleFold);
-    toolbar.append(foldToggle);
+    toolbarInner.append(foldToggle);
     frame.append(expandBar);
   }
 

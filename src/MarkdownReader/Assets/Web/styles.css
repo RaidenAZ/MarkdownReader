@@ -396,7 +396,7 @@ code { font-family: var(--mono); font-size: .86em; }
   align-items: center;
   gap: 2px;
   height: 26px;
-  padding: 2px 4px 2px 8px;
+  padding: 2px 3px 2px 8px;
   border: 1px solid var(--rule-strong);
   border-radius: 7px;
   background: var(--panel-solid);
@@ -405,12 +405,73 @@ code { font-family: var(--mono); font-size: .86em; }
   font: 11.5px/1 var(--sans);
   opacity: 0;
   transform: translateY(-1px);
-  transition: opacity .15s ease, transform .15s ease;
+  transition:
+    opacity .15s ease,
+    transform .15s ease,
+    right .22s cubic-bezier(.2, .8, .2, 1),
+    padding .22s cubic-bezier(.2, .8, .2, 1),
+    gap .22s cubic-bezier(.2, .8, .2, 1),
+    border-radius .22s cubic-bezier(.2, .8, .2, 1),
+    border-color .18s ease;
 }
 .code-block:hover .code-toolbar,
 .code-block:focus-within .code-toolbar {
   opacity: 1;
   transform: none;
+}
+.code-toolbar-items {
+  display: grid;
+  grid-template-columns: 1fr;
+  overflow: hidden;
+  opacity: 1;
+  transition: grid-template-columns .22s cubic-bezier(.2, .8, .2, 1), opacity .16s ease;
+}
+.code-toolbar-inner {
+  min-width: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  white-space: nowrap;
+  overflow: hidden;
+}
+.code-dock-toggle {
+  width: 20px;
+  flex: 0 0 auto;
+  transition: width .22s cubic-bezier(.2, .8, .2, 1), background .14s ease, color .14s ease;
+}
+.code-dock-toggle svg {
+  width: 12px;
+  height: 12px;
+  transition: transform .22s cubic-bezier(.2, .8, .2, 1);
+}
+.code-toolbar.is-docked {
+  right: -1px;
+  gap: 0;
+  padding: 2px 0 2px 1px;
+  border-radius: 7px 0 0 7px;
+  border-right-color: transparent;
+  box-shadow: -2px 2px 8px rgb(15 23 42 / 5%);
+}
+.code-block:hover .code-toolbar.is-docked,
+.mermaid-block:hover .code-toolbar.is-docked {
+  opacity: .72;
+}
+.code-block:hover .code-toolbar.is-docked:hover,
+.code-block:focus-within .code-toolbar.is-docked,
+.mermaid-block:hover .code-toolbar.is-docked:hover,
+.mermaid-block:focus-within .code-toolbar.is-docked {
+  opacity: 1;
+}
+.code-toolbar.is-docked .code-toolbar-items {
+  grid-template-columns: 0fr;
+  opacity: 0;
+  pointer-events: none;
+}
+.code-toolbar.is-docked .code-dock-toggle {
+  width: 16px;
+}
+.code-toolbar.is-docked .code-dock-toggle svg {
+  transform: rotate(180deg);
 }
 .code-lang {
   color: var(--muted);
@@ -1161,4 +1222,5 @@ dialog#lightbox::backdrop { background: transparent; }
   .ref-target-flash { animation: none; }
   .ref-popover { transition: none; }
   #welcome, #manuscript { transition: none; }
+  .code-toolbar, .code-toolbar-items, .code-dock-toggle, .code-dock-toggle svg { transition: none; }
 }
