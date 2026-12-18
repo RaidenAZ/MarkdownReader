@@ -74,10 +74,23 @@
             <ui:TitleBar.Header>
                 <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="8,0,0,0"
                             shell:WindowChrome.IsHitTestVisibleInChrome="True">
-                    <Button Style="{StaticResource GhostIconButton}" ToolTip="切换侧栏 (Ctrl+B)" AutomationProperties.Name="切换侧栏" Click="ToggleSidebar">
-                        <Path Data="M3.5,2.5 H14.5 A1.5,1.5 0 0 1 16,4 V14 A1.5,1.5 0 0 1 14.5,15.5 H3.5 A1.5,1.5 0 0 1 2,14 V4 A1.5,1.5 0 0 1 3.5,2.5 Z M6.5,2.5 V15.5"
-                              Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
-                              StrokeThickness="1.35" Width="16" Height="16" Stretch="Uniform" />
+                    <Button x:Name="SidebarToggleButton" Style="{StaticResource GhostIconButton}"
+                            ToolTip="隐藏侧栏 (Ctrl+B)" AutomationProperties.Name="隐藏侧栏" Click="ToggleSidebar">
+                        <Canvas Width="16" Height="16">
+                            <Path Data="M3.7,2.25 H12.3 A2.2,2.2 0 0 1 14.5,4.45 V11.55 A2.2,2.2 0 0 1 12.3,13.75 H3.7 A2.2,2.2 0 0 1 1.5,11.55 V4.45 A2.2,2.2 0 0 1 3.7,2.25 Z"
+                                  Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                                  StrokeThickness="1.35" />
+                            <Line x:Name="SidebarToggleDivider" X1="5.8" Y1="2.85" X2="5.8" Y2="13.15"
+                                  Stroke="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                                  StrokeThickness="1.35" StrokeStartLineCap="Round" StrokeEndLineCap="Round">
+                                <Line.RenderTransform>
+                                    <TransformGroup>
+                                        <ScaleTransform x:Name="SidebarDividerScale" ScaleY="1" CenterX="5.8" CenterY="8" />
+                                        <TranslateTransform x:Name="SidebarDividerOffset" X="0" />
+                                    </TransformGroup>
+                                </Line.RenderTransform>
+                            </Line>
+                        </Canvas>
                     </Button>
                     <Button Style="{StaticResource SidebarActionButton}" Height="28" Padding="8,0" Margin="2,0,0,0"
                             ToolTip="返回起始页 (Ctrl+Home)" Click="ReturnHome">
@@ -117,11 +130,18 @@
             </ui:TitleBar.TrailingContent>
         </ui:TitleBar>
         <Grid Grid.Row="1">
-            <Grid.ColumnDefinitions>
-                <ColumnDefinition Width="Auto" />
-                <ColumnDefinition Width="*" />
-            </Grid.ColumnDefinitions>
-            <Border x:Name="Sidebar" Width="228" Padding="10,6,6,10">
+            <Border x:Name="SheetContainer" Margin="228,0,8,8" CornerRadius="10"
+                    BorderThickness="1" ClipToBounds="True">
+                <TextBlock x:Name="HostError" TextWrapping="Wrap" Visibility="Collapsed"
+                           Margin="24" VerticalAlignment="Center" HorizontalAlignment="Center" />
+            </Border>
+            <web:WebView2 x:Name="Canvas" Margin="9,1,9,9" AllowExternalDrop="True"
+                          SizeChanged="UpdateCanvasRegion" />
+            <Border x:Name="SidebarHost" Width="228" HorizontalAlignment="Left" ClipToBounds="True">
+                <Border x:Name="Sidebar" Width="228" HorizontalAlignment="Left" Padding="10,6,6,10">
+                    <Border.RenderTransform>
+                        <TranslateTransform x:Name="SidebarSlide" X="0" />
+                    </Border.RenderTransform>
                 <DockPanel>
                     <StackPanel DockPanel.Dock="Bottom" Margin="0,8,0,0">
                         <Border Height="1" Background="{DynamicResource DividerStrokeColorDefaultBrush}" Opacity="0.55" Margin="8,0,8,8" />
@@ -315,15 +335,7 @@
                         </StackPanel>
                     </ScrollViewer>
                 </DockPanel>
-            </Border>
-            <Border x:Name="SheetContainer" Grid.Column="1" Margin="0,0,8,8" CornerRadius="10"
-                    BorderThickness="1" ClipToBounds="True">
-                <Grid>
-                    <web:WebView2 x:Name="Canvas" AllowExternalDrop="True"
-                                  SizeChanged="UpdateCanvasRegion" />
-                    <TextBlock x:Name="HostError" TextWrapping="Wrap" Visibility="Collapsed"
-                               Margin="24" VerticalAlignment="Center" HorizontalAlignment="Center" />
-                </Grid>
+                </Border>
             </Border>
             <Popup x:Name="SidebarHoverCard" Placement="Right" PlacementTarget="{Binding ElementName=Sidebar}" HorizontalOffset="8"
                    AllowsTransparency="True" StaysOpen="True" IsHitTestVisible="False">
