@@ -72,6 +72,7 @@ public partial class MainWindow : FluentWindow
         this.startupPath = startupPath;
         state = storage.Load();
         InitializeComponent();
+        SetSidebarOpen(state.SidebarOpen, animate: false, persist: false);
         ApplyTheme(watchSystem: false);
         if (state.Window is { } placement &&
             new Rect(placement.Left, placement.Top, Math.Max(0, placement.Width), Math.Max(0, placement.Height))
@@ -128,7 +129,7 @@ public partial class MainWindow : FluentWindow
         }
 
         if (state.Workspace is { } folder && Directory.Exists(folder))
-            await OpenWorkspace(folder);
+            await OpenWorkspace(folder, revealSidebar: false);
         if (!string.IsNullOrWhiteSpace(startupPath))
             await Import(startupPath);
     }
@@ -565,7 +566,7 @@ public partial class MainWindow : FluentWindow
         }
     }
 
-    private async Task OpenWorkspace(string path, bool refresh = false)
+    private async Task OpenWorkspace(string path, bool refresh = false, bool revealSidebar = true)
     {
         if (!refresh)
         {
@@ -584,8 +585,8 @@ public partial class MainWindow : FluentWindow
                 workspaceWatcher = new LiveFileWatcherService(path, "*", true,
                     NotifyFilters.FileName | NotifyFilters.DirectoryName, async () => await OpenWorkspace(path, refresh: true));
                 state.Workspace = path;
-                if (!sidebarOpen)
-                    SetSidebarOpen(true, animate: true);
+                if (revealSidebar && !sidebarOpen)
+                    SetSidebarOpen(true, animate: true, persist: false);
                 SaveState();
             }
             workspace = entries;
@@ -972,6 +973,7 @@ public partial class MainWindow : FluentWindow
         var bounds = RestoreBounds;
         if (!bounds.IsEmpty)
             state.Window = new WindowPlacement(bounds.Left, bounds.Top, bounds.Width, bounds.Height, WindowState == WindowState.Maximized);
+        state.SidebarOpen = sidebarOpen;
         SaveState();
 
         if (followsSystem)
@@ -1024,10 +1026,16 @@ public partial class MainWindow : FluentWindow
     }
     private void ToggleSidebar(object sender, RoutedEventArgs args) => SetSidebarOpen(!sidebarOpen, animate: true);
 
-    private void SetSidebarOpen(bool open, bool animate)
+    private void SetSidebarOpen(bool open, bool animate, bool persist = true)
     {
         HideSidebarHover();
         sidebarOpen = open;
+        if (state.SidebarOpen != open)
+        {
+            state.SidebarOpen = open;
+            if (persist)
+                SaveState();
+        }
 
         var label = open ? "隐藏侧栏" : "展开侧栏";
         SidebarToggleButton.ToolTip = $"{label} (Ctrl+B)";
