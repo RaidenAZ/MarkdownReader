@@ -18,6 +18,12 @@ public static partial class EpubPathUtils
     public const int MaxArchiveEntries = 50_000;
     public const long MaxXmlCharacters = 8 * 1024 * 1024;
 
+    internal static readonly HashSet<string> VoidHtmlTags = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "area", "base", "br", "col", "embed", "hr", "img", "input",
+        "link", "meta", "param", "source", "track", "wbr"
+    };
+
     private static readonly Encoding StrictUtf8 = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
     private static readonly Lazy<Encoding> Gb18030 = new(() =>
     {

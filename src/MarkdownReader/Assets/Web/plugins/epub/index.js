@@ -8,7 +8,7 @@ import {
 } from "./parser.js";
 import { buildChapterStylesheet } from "./css-sanitizer.js";
 import { runContrastGuard } from "./contrast-guard.js";
-import { collectSameChapterFootnotes } from "./footnotes.js";
+import { collectChapterFootnotes } from "./footnotes.js";
 
 const PLUGIN_CSS_ID = "folio-plugin-epub-css";
 const CHAPTER_STYLE_ID = "epub-chapter-style";
@@ -114,6 +114,14 @@ export function createRenderer(host) {
   let chapterAbortController = null;
   let pluginEpoch = 0;
   let chapterRequestId = 0;
+  let fragmentRequestId = 0;
+  let pendingFragments = new Map();
+  let fragmentCache = new Map();
+  let searchRequestId = 0;
+  let searchDebounceTimer = null;
+  let activeSearch = null;
+  let pendingSearchHighlight = null;
+  let searchHighlightToken = 0;
   let activeBookToken = "";
   let activePath = "";
   let metadata = null;
@@ -463,6 +471,7 @@ export function createRenderer(host) {
 
   function renderChapter(chapter, targetFragment = null, restoreProgress = null, saveAfterChapterChange = false) {
     // Abort previous chapter's DOM listeners immediately so detached buttons/images are GC'd
+    cancelPendingFragments();
     chapterAbortController?.abort();
     chapterAbortController = new AbortController();
     const chapterSignal = chapterAbortController.signal;
@@ -526,9 +535,17 @@ export function createRenderer(host) {
     enhanceDataTables();
     refineInlineImagesAfterLoad(epoch, chapterSignal);
 
-    const peekMap = collectSameChapterFootnotes(host.article, chapter, domId => {
-      scrollToDomId(domId, true);
-      syncActiveTocHighlight();
+    const peekMap = collectChapterFootnotes(host.article, chapter, {
+      bookToken: activeBookToken,
+      findSpineIndex,
+      onJumpToDomId: domId => {
+        scrollToDomId(domId, true);
+        syncActiveTocHighlight();
+      },
+      onJumpToChapter: (targetSpine, targetHref, targetFrag) => {
+        requestChapter(targetSpine, targetHref, targetFrag);
+      },
+      fetchCrossChapterFragment
     });
     host.registerPeekEntries(peekMap);
 
@@ -541,7 +558,36 @@ export function createRenderer(host) {
     // Post-Render Computed Contrast Guard (runs after epub.css & chapter styles are mounted)
     runContrastGuard(host.article, Boolean(host.getReadingState().dark));
 
+    const matchedSearch = pendingSearchHighlight &&
+      pendingSearchHighlight.spineIndex === chapter.spineIndex &&
+      pendingSearchHighlight.requestId === reqId
+      ? pendingSearchHighlight
+      : null;
+    pendingSearchHighlight = null;
+    const hlToken = ++searchHighlightToken;
+
     syncActiveTocHighlight();
+    if (matchedSearch) {
+      host.highlightInPageMatch?.(matchedSearch.query, matchedSearch.matchIndex);
+      void (async () => {
+        restoringPosition = true;
+        try {
+          await Promise.race([waitForAboveFoldImages(host.article, host.manuscript), delay(120)]);
+          if (epoch !== pluginEpoch || reqId !== chapterRequestId || hlToken !== searchHighlightToken) return;
+          if (host.isFindOpen && !host.isFindOpen()) return;
+          host.highlightInPageMatch?.(matchedSearch.query, matchedSearch.matchIndex);
+          updateProgressMeta();
+          syncActiveTocHighlight();
+        } finally {
+          if (epoch === pluginEpoch && reqId === chapterRequestId) {
+            restoringPosition = false;
+            if (saveAfterChapterChange) saveCurrentProgress();
+          }
+        }
+      })();
+      return;
+    }
+
     host.refreshFind(false);
 
     if (targetFragment || (restoreProgress && restoreProgress.ratio > 0)) {
@@ -551,8 +597,164 @@ export function createRenderer(host) {
     }
   }
 
-  function requestChapter(spineIndex, href, fragment) {
+  function cancelPendingFragments() {
+    for (const entry of pendingFragments.values()) {
+      entry.cancel();
+    }
+    pendingFragments.clear();
+  }
+
+  function fetchCrossChapterFragment(href, fragment, signal) {
+    if (!activeBookToken || !href || !fragment || signal?.aborted) {
+      return Promise.resolve(null);
+    }
+
+    const cacheKey = `${href.toLowerCase()}#${fragment}`;
+    if (fragmentCache.has(cacheKey)) {
+      return Promise.resolve(fragmentCache.get(cacheKey));
+    }
+
+    const reqId = ++fragmentRequestId;
+    const reqEpoch = pluginEpoch;
+    const reqBookToken = activeBookToken;
+
+    return new Promise(resolve => {
+      let settled = false;
+      const finish = value => {
+        if (settled) return;
+        settled = true;
+        pendingFragments.delete(reqId);
+        if (signal) signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      };
+      const onAbort = () => finish(null);
+
+      pendingFragments.set(reqId, {
+        epoch: reqEpoch,
+        bookToken: reqBookToken,
+        cacheKey,
+        resolve: finish,
+        cancel: () => finish(null)
+      });
+
+      if (signal) {
+        if (signal.aborted) {
+          finish(null);
+          return;
+        }
+        signal.addEventListener("abort", onAbort, { once: true });
+      }
+
+      host.sendPluginMessage("epub", "fetchFragment", {
+        bookToken: reqBookToken,
+        requestId: reqId,
+        href,
+        fragment
+      });
+    });
+  }
+
+  function cancelActiveSearch() {
+    if (searchDebounceTimer !== null) {
+      clearTimeout(searchDebounceTimer);
+      searchDebounceTimer = null;
+    }
+    activeSearch = null;
+  }
+
+  function handleFullBookSearch(searchTerm, options = {}) {
+    if (options.scopeId === "cancel") {
+      const hadActive = Boolean(activeSearch);
+      cancelActiveSearch();
+      searchHighlightToken++;
+      pendingSearchHighlight = null;
+      if (hadActive && activeBookToken) {
+        host.sendPluginMessage("epub", "searchBook", {
+          bookToken: activeBookToken,
+          requestId: ++searchRequestId,
+          query: ""
+        });
+      }
+      return true;
+    }
+    if (options.scopeId !== "book") return false;
+    const hadActive = Boolean(activeSearch);
+    cancelActiveSearch();
+    searchHighlightToken++;
+    pendingSearchHighlight = null;
+    const reqId = ++searchRequestId;
+    const q = String(searchTerm || "").trim();
+    const signal = options.signal || null;
+    const setResults = typeof options.setResults === "function" ? options.setResults : null;
+
+    if (!q || !activeBookToken || signal?.aborted) {
+      if (hadActive && activeBookToken) {
+        host.sendPluginMessage("epub", "searchBook", {
+          bookToken: activeBookToken,
+          requestId: reqId,
+          query: ""
+        });
+      }
+      return true;
+    }
+
+    const reqEpoch = pluginEpoch;
+    const reqBookToken = activeBookToken;
+    activeSearch = { requestId: reqId, epoch: reqEpoch, bookToken: reqBookToken, signal, setResults };
+
+    if (signal) {
+      signal.addEventListener("abort", () => {
+        if (activeSearch?.requestId === reqId) cancelActiveSearch();
+      }, { once: true });
+    }
+
+    setResults?.({ loading: true });
+
+    const dispatch = () => {
+      if (signal?.aborted || reqEpoch !== pluginEpoch || activeSearch?.requestId !== reqId) return;
+      host.sendPluginMessage("epub", "searchBook", {
+        bookToken: reqBookToken,
+        requestId: reqId,
+        query: q
+      });
+    };
+
+    if (options.immediate) {
+      dispatch();
+    } else {
+      searchDebounceTimer = setTimeout(() => {
+        searchDebounceTimer = null;
+        dispatch();
+      }, 140);
+    }
+    return true;
+  }
+
+  function handleSelectSearchResult(hit, group, searchQuery) {
+    if (!hit || !group || !searchQuery) return;
+    searchHighlightToken++;
+    if (currentChapter && currentChapter.spineIndex === group.spineIndex) {
+      pendingSearchHighlight = null;
+      host.highlightInPageMatch?.(searchQuery, hit.matchIndex);
+      syncActiveTocHighlight();
+      saveCurrentProgress();
+      return;
+    }
+
+    const nextReqId = chapterRequestId + 1;
+    pendingSearchHighlight = {
+      spineIndex: group.spineIndex,
+      query: searchQuery,
+      matchIndex: hit.matchIndex,
+      requestId: nextReqId
+    };
+    requestChapter(group.spineIndex, null, null, true);
+  }
+
+  function requestChapter(spineIndex, href, fragment, keepPendingSearch = false) {
     if (!activeBookToken) return;
+    cancelPendingFragments();
+    if (!keepPendingSearch) pendingSearchHighlight = null;
     saveCurrentProgress();
     const requestId = ++chapterRequestId;
     host.sendPluginMessage("epub", "loadChapter", {
@@ -651,6 +853,13 @@ export function createRenderer(host) {
   function cleanupDomAndListeners() {
     pluginEpoch++;
     chapterRequestId++;
+    fragmentRequestId++;
+    searchRequestId++;
+    searchHighlightToken++;
+    cancelPendingFragments();
+    cancelActiveSearch();
+    pendingSearchHighlight = null;
+    fragmentCache.clear();
     restoringPosition = false;
     chapterAbortController?.abort();
     chapterAbortController = null;
@@ -666,7 +875,7 @@ export function createRenderer(host) {
     document.getElementById(CHAPTER_NAV_ID)?.remove();
     document.getElementById(COMPAT_BANNER_ID)?.remove();
     host.clearOutline();
-    host.configureFind({ placeholder: "在本文中查找", onScopeSearch: null });
+    host.configureFind({ placeholder: "在本文中查找", scopes: null, onScopeSearch: null, onSelectResult: null });
     host.clearFind();
     host.hideRefPopover(true);
     host.registerPeekEntries(new Map());
@@ -698,7 +907,16 @@ export function createRenderer(host) {
       spineByHref = new Map(spine.map(item => [String(item.href || "").toLowerCase(), item.index]));
       flatToc = flattenTocTree(payload.toc || []);
 
-      host.configureFind({ placeholder: "在当前章中查找", onScopeSearch: null });
+      host.configureFind({
+        placeholder: "在当前章中查找",
+        scopes: [
+          { id: "chapter", label: "本章", local: true, placeholder: "在当前章中查找" },
+          { id: "book", label: "全书", local: false, placeholder: "在全书中查找" }
+        ],
+        defaultScope: "chapter",
+        onScopeSearch: handleFullBookSearch,
+        onSelectResult: handleSelectSearchResult
+      });
       document.addEventListener("keydown", onKeyDown, { signal: abortController.signal });
       host.article.addEventListener("click", onArticleClick, { signal: abortController.signal });
 
@@ -709,11 +927,36 @@ export function createRenderer(host) {
     },
 
     handleMessage(kind, payload) {
-      if (kind !== "chapter" || !payload) return;
-      if (payload.bookToken !== activeBookToken) return;
-      if (typeof payload.requestId === "number" && payload.requestId !== chapterRequestId) return;
-      if (payload.chapter) {
-        renderChapter(payload.chapter, payload.targetFragment || null, null, true);
+      if (!payload || payload.bookToken !== activeBookToken) return;
+      if (kind === "chapter") {
+        if (typeof payload.requestId === "number" && payload.requestId !== chapterRequestId) return;
+        if (payload.chapter) {
+          renderChapter(payload.chapter, payload.targetFragment || null, null, true);
+        }
+        return;
+      }
+      if (kind === "fragment") {
+        const pending = pendingFragments.get(payload.requestId);
+        if (!pending || pending.epoch !== pluginEpoch || pending.bookToken !== activeBookToken) return;
+        if (payload.found && payload.html) {
+          if (fragmentCache.size >= 64) {
+            const oldestKey = fragmentCache.keys().next().value;
+            if (oldestKey !== undefined) fragmentCache.delete(oldestKey);
+          }
+          fragmentCache.set(pending.cacheKey, payload);
+        }
+        pending.resolve(payload);
+        return;
+      }
+      if (kind === "searchResults") {
+        if (!activeSearch) return;
+        if (payload.requestId !== activeSearch.requestId ||
+            activeSearch.epoch !== pluginEpoch ||
+            activeSearch.bookToken !== activeBookToken ||
+            activeSearch.signal?.aborted) {
+          return;
+        }
+        activeSearch.setResults?.(payload);
       }
     },
 

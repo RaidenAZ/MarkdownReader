@@ -15,6 +15,9 @@ public sealed class EpubDocumentSession : IDocumentSession
     private volatile int currentSpineIndex;
     private EpubChapterPayload? preloadedChapter;
     private EpubProgressState? preloadedProgress;
+    private CancellationTokenSource? fragmentCts;
+    private CancellationTokenSource? searchCts;
+    private EpubBookSearchIndex? searchIndex;
     private bool disposed;
 
     public EpubDocumentSession(
@@ -153,6 +156,106 @@ public sealed class EpubDocumentSession : IDocumentSession
         return chapter;
     }
 
+    public CancellationTokenSource BeginFragmentRequest(CancellationToken sessionCt) =>
+        ReplaceRequestCts(ref fragmentCts, sessionCt);
+
+    public void CompleteFragmentRequest(CancellationTokenSource requestCts) =>
+        ClearRequestCts(ref fragmentCts, requestCts);
+
+    public EpubFragmentResult ExtractFragment(string? href, string? fragment, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        lock (sync)
+        {
+            ct.ThrowIfCancellationRequested();
+            ObjectDisposedException.ThrowIf(disposed, this);
+        }
+
+        var result = EpubFragmentExtractor.Extract(package, href, fragment, ct);
+        ct.ThrowIfCancellationRequested();
+
+        lock (sync)
+        {
+            ct.ThrowIfCancellationRequested();
+            ObjectDisposedException.ThrowIf(disposed, this);
+        }
+        return result;
+    }
+
+    public CancellationTokenSource BeginSearchRequest(CancellationToken sessionCt) =>
+        ReplaceRequestCts(ref searchCts, sessionCt);
+
+    public void CompleteSearchRequest(CancellationTokenSource requestCts) =>
+        ClearRequestCts(ref searchCts, requestCts);
+
+    public void CancelActiveSearch()
+    {
+        CancellationTokenSource? current;
+        lock (sync)
+        {
+            current = searchCts;
+            searchCts = null;
+        }
+        if (current is not null)
+        {
+            try { current.Cancel(); } catch (ObjectDisposedException) { }
+        }
+    }
+
+    private CancellationTokenSource ReplaceRequestCts(ref CancellationTokenSource? slot, CancellationToken sessionCt)
+    {
+        sessionCt.ThrowIfCancellationRequested();
+        CancellationTokenSource? previous;
+        CancellationTokenSource next;
+        lock (sync)
+        {
+            sessionCt.ThrowIfCancellationRequested();
+            ObjectDisposedException.ThrowIf(disposed, this);
+            previous = slot;
+            next = CancellationTokenSource.CreateLinkedTokenSource(sessionCt);
+            slot = next;
+        }
+
+        if (previous is not null)
+        {
+            try { previous.Cancel(); } catch (ObjectDisposedException) { }
+        }
+        return next;
+    }
+
+    private void ClearRequestCts(ref CancellationTokenSource? slot, CancellationTokenSource requestCts)
+    {
+        lock (sync)
+        {
+            if (ReferenceEquals(slot, requestCts))
+                slot = null;
+        }
+        requestCts.Dispose();
+    }
+
+    public EpubBookSearchResult SearchBook(string? query, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        EpubBookSearchIndex index;
+        lock (sync)
+        {
+            ct.ThrowIfCancellationRequested();
+            ObjectDisposedException.ThrowIf(disposed, this);
+            searchIndex ??= new EpubBookSearchIndex(package);
+            index = searchIndex;
+        }
+
+        var result = index.Search(query, ct);
+        ct.ThrowIfCancellationRequested();
+
+        lock (sync)
+        {
+            ct.ThrowIfCancellationRequested();
+            ObjectDisposedException.ThrowIf(disposed, this);
+        }
+        return result;
+    }
+
     public bool TryReserveFontBudget(string normalizedFontPath, int byteLength)
     {
         if (byteLength <= 0 || byteLength > EpubPathUtils.MaxSingleFontBytes)
@@ -177,6 +280,9 @@ public sealed class EpubDocumentSession : IDocumentSession
 
     public void Dispose()
     {
+        CancellationTokenSource? activeFragCts;
+        CancellationTokenSource? activeSearchCts;
+        EpubBookSearchIndex? activeSearchIndex;
         lock (sync)
         {
             if (disposed)
@@ -184,9 +290,24 @@ public sealed class EpubDocumentSession : IDocumentSession
             disposed = true;
             preloadedChapter = null;
             preloadedProgress = null;
+            activeFragCts = fragmentCts;
+            fragmentCts = null;
+            activeSearchCts = searchCts;
+            searchCts = null;
+            activeSearchIndex = searchIndex;
+            searchIndex = null;
             servedFontSizes.Clear();
             servedFontTotalBytes = 0;
         }
+        if (activeFragCts is not null)
+        {
+            try { activeFragCts.Cancel(); } catch (ObjectDisposedException) { }
+        }
+        if (activeSearchCts is not null)
+        {
+            try { activeSearchCts.Cancel(); } catch (ObjectDisposedException) { }
+        }
+        activeSearchIndex?.Clear();
         package.Dispose();
     }
 }

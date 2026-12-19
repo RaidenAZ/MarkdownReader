@@ -81,12 +81,14 @@
   <div id="width-toast" hidden></div>
   <dialog id="find-panel" aria-label="页内查找">
     <div class="find-row">
+      <div id="find-scope" class="segments find-scope" role="group" aria-label="查找范围" hidden></div>
       <input id="query" type="search" placeholder="在本文中查找" aria-label="在本文中查找">
       <output id="find-count" aria-live="polite"></output>
       <button class="icon" id="find-previous" title="上一个匹配" aria-label="上一个匹配">↑</button>
       <button class="icon" id="find-next" title="下一个匹配" aria-label="下一个匹配">↓</button>
       <button class="icon" data-close title="关闭" aria-label="关闭">×</button>
     </div>
+    <div id="find-results" class="find-results" hidden role="listbox" aria-label="查找结果"></div>
   </dialog>
   <dialog id="typography-panel" class="settings-panel" aria-labelledby="typography-title">
     <header><strong id="typography-title">排版</strong><button class="icon" data-close aria-label="关闭" title="关闭">×</button></header>

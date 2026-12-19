@@ -24,6 +24,8 @@ const outlineCollapse = byId("outline-collapse");
 const outlineItems = byId("outline-items");
 const welcome = byId("welcome");
 const query = byId("query");
+const findScopeEl = byId("find-scope");
+const findResultsEl = byId("find-results");
 const widthToast = byId("width-toast");
 const panels = { find: byId("find-panel"), typography: byId("typography-panel"), theme: byId("theme-panel") };
 const lightbox = byId("lightbox");
@@ -50,13 +52,19 @@ let hasActiveSession = false;
 let renderEpoch = 0;
 let progressRestoreFrame = 0;
 let customOutline = null;
-let findConfig = { placeholder: "在本文中查找", onScopeSearch: null };
+let findConfig = { placeholder: "在本文中查找", scopes: null, activeScopeId: null, onScopeSearch: null, onSelectResult: null };
+let scopeSearchAbortController = null;
+let remoteFindEntries = [];
+let remoteFindIndex = -1;
+let remoteFindQuery = "";
+let remoteFindCompletedQuery = null;
+let remoteFindTotal = 0;
 let blocks = [];
 let headings = [];
 let activeMacros = {};
 let peekRegistry = new Map();
 let lastFootnoteReturn = new Map();
-let popoverState = { trigger: null, entry: null, showTimer: null, hideTimer: null };
+let popoverState = { trigger: null, entry: null, showTimer: null, hideTimer: null, abortController: null, resolvedCopyText: null };
 let popoverRenderToken = 0;
 const loadedPlugins = new Map();
 let reading = { theme: "system", font: "sans", fontSize: 17, contentWidth: 820, outlineOpen: true, autoPromoteRecent: false, rememberProgress: false, bodyFont: "", codeFont: "" };
@@ -1071,11 +1079,15 @@ function showRefPopover(trigger) {
   if (!entry) return;
 
   const token = ++popoverRenderToken;
+  popoverState.abortController?.abort();
+  const abortController = new AbortController();
   if (popoverState.trigger && popoverState.trigger !== trigger) {
     popoverState.trigger.classList.remove("is-active");
   }
   popoverState.trigger = trigger;
   popoverState.entry = entry;
+  popoverState.abortController = abortController;
+  popoverState.resolvedCopyText = null;
   trigger.classList.add("is-active");
 
   refPopover.dataset.kind = entry.kind || "footnote";
@@ -1098,20 +1110,31 @@ function showRefPopover(trigger) {
     });
   };
 
-  const rendered = entry.renderBody();
+  const applyResolved = resolved => {
+    const isRich = resolved && typeof resolved === "object" && "body" in resolved && typeof resolved.nodeType !== "number";
+    const bodyNode = isRich ? resolved.body : resolved;
+    if (!bodyNode) {
+      hideRefPopover(true);
+      return;
+    }
+    if (isRich) {
+      if (typeof resolved.meta === "string") refPopoverMeta.textContent = resolved.meta;
+      if (typeof resolved.wide === "boolean") refPopover.classList.toggle("is-wide", resolved.wide);
+      if (typeof resolved.copyText === "string") popoverState.resolvedCopyText = resolved.copyText;
+    }
+    refPopoverBody.replaceChildren(bodyNode);
+    refPopoverBody.scrollTop = 0;
+    positionRefPopover(trigger);
+  };
+
+  const rendered = entry.renderBody(abortController.signal);
   if (rendered && typeof rendered.then === "function") {
     refPopoverBody.replaceChildren(element("p", "ref-popover-loading", "加载中…"));
     refPopoverBody.scrollTop = 0;
     reveal();
     rendered.then(resolved => {
-      if (token !== popoverRenderToken || popoverState.trigger !== trigger || refPopover.hidden) return;
-      if (!resolved) {
-        hideRefPopover(true);
-        return;
-      }
-      refPopoverBody.replaceChildren(resolved);
-      refPopoverBody.scrollTop = 0;
-      positionRefPopover(trigger);
+      if (token !== popoverRenderToken || popoverState.trigger !== trigger || refPopover.hidden || abortController.signal.aborted) return;
+      applyResolved(resolved);
     }).catch(() => {
       if (token === popoverRenderToken) hideRefPopover(true);
     });
@@ -1136,6 +1159,9 @@ function hideRefPopover(immediate = false) {
   clearTimeout(popoverState.hideTimer);
   const closeNow = () => {
     popoverRenderToken++;
+    popoverState.abortController?.abort();
+    popoverState.abortController = null;
+    popoverState.resolvedCopyText = null;
     popoverState.trigger?.classList.remove("is-active");
     refPopover.classList.remove("is-visible");
     refPopover.hidden = true;
@@ -1962,17 +1988,111 @@ manuscript.addEventListener("scroll", () => {
   scheduleProgressSave();
 }, { passive: true });
 
-function configureFind(options = {}) {
-  const placeholder = options?.placeholder || "在本文中查找";
-  findConfig = {
-    placeholder,
-    onScopeSearch: typeof options?.onScopeSearch === "function" ? options.onScopeSearch : null
-  };
+function getActiveFindScope() {
+  if (!Array.isArray(findConfig.scopes) || findConfig.scopes.length === 0) return null;
+  return findConfig.scopes.find(s => s.id === findConfig.activeScopeId) || findConfig.scopes[0];
+}
+
+function isRemoteFindScope() {
+  const scope = getActiveFindScope();
+  return Boolean(scope && !scope.local && typeof findConfig.onScopeSearch === "function");
+}
+
+function abortRemoteFind() {
+  scopeSearchAbortController?.abort();
+  scopeSearchAbortController = null;
+}
+
+function clearRemoteFindResults() {
+  remoteFindEntries = [];
+  remoteFindIndex = -1;
+  remoteFindQuery = "";
+  remoteFindCompletedQuery = null;
+  remoteFindTotal = 0;
+  if (findResultsEl) {
+    findResultsEl.removeAttribute("aria-busy");
+    findResultsEl.replaceChildren();
+    findResultsEl.hidden = true;
+  }
+  panels.find?.classList?.remove("has-results");
+}
+
+function updateFindScopeUi() {
+  const scopes = findConfig.scopes;
+  const activeScope = getActiveFindScope();
+  const placeholder = activeScope?.placeholder || findConfig.placeholder || "在本文中查找";
   query.placeholder = placeholder;
   query.setAttribute("aria-label", placeholder);
+
+  if (!findScopeEl) return;
+  if (!Array.isArray(scopes) || scopes.length <= 1) {
+    findScopeEl.replaceChildren();
+    findScopeEl.hidden = true;
+    return;
+  }
+
+  const frag = document.createDocumentFragment();
+  for (const scope of scopes) {
+    const btn = element("button", "", scope.label || scope.id);
+    btn.type = "button";
+    btn.dataset.findScope = scope.id;
+    btn.setAttribute("aria-pressed", String(scope.id === activeScope?.id));
+    btn.addEventListener("click", () => {
+      if (findConfig.activeScopeId === scope.id) return;
+      const wasRemote = isRemoteFindScope();
+      findConfig.activeScopeId = scope.id;
+      abortRemoteFind();
+      if (wasRemote) {
+        findConfig.onScopeSearch?.("", { scopeId: "cancel", jump: false, immediate: true, signal: null, setResults: () => {} });
+      }
+      clearRemoteFindResults();
+      matches.clear();
+      currentMatch.clear();
+      findIndex = -1;
+      for (const b of findScopeEl.querySelectorAll("button[data-find-scope]")) {
+        b.setAttribute("aria-pressed", String(b.dataset.findScope === scope.id));
+      }
+      const nextPlaceholder = scope.placeholder || findConfig.placeholder || "在本文中查找";
+      query.placeholder = nextPlaceholder;
+      query.setAttribute("aria-label", nextPlaceholder);
+      query.focus();
+      if (panels.find.open) findInPage(true, true);
+    });
+    frag.append(btn);
+  }
+  findScopeEl.replaceChildren(frag);
+  findScopeEl.hidden = false;
+}
+
+function configureFind(options = {}) {
+  abortRemoteFind();
+  clearRemoteFindResults();
+  const placeholder = options?.placeholder || "在本文中查找";
+  const scopes = Array.isArray(options?.scopes) && options.scopes.length > 0
+    ? options.scopes.map(s => ({
+      id: String(s.id),
+      label: String(s.label || s.id),
+      local: Boolean(s.local),
+      placeholder: s.placeholder || placeholder
+    }))
+    : null;
+  const defaultScope = scopes
+    ? (scopes.find(s => s.id === options?.defaultScope)?.id || scopes[0].id)
+    : null;
+
+  findConfig = {
+    placeholder,
+    scopes,
+    activeScopeId: defaultScope,
+    onScopeSearch: typeof options?.onScopeSearch === "function" ? options.onScopeSearch : null,
+    onSelectResult: typeof options?.onSelectResult === "function" ? options.onSelectResult : null
+  };
+  updateFindScopeUi();
 }
 
 function clearFind() {
+  abortRemoteFind();
+  clearRemoteFindResults();
   matches.clear();
   currentMatch.clear();
   findIndex = -1;
@@ -1980,35 +2100,207 @@ function clearFind() {
   byId("find-previous").disabled = byId("find-next").disabled = true;
 }
 
-function findInPage(jump = false) {
-  const search = query.value.trim();
-  if (typeof findConfig.onScopeSearch === "function" && findConfig.onScopeSearch(search, { jump }) === true) {
+function buildSearchRegex(search) {
+  const parts = search.split(/\s+/).filter(Boolean);
+  if (parts.length > 1) {
+    return new RegExp(parts.map(p => RegExp.escape(p)).join("\\s+"), "giu");
+  }
+  return new RegExp(RegExp.escape(search), "giu");
+}
+
+function collectInPageMatches(searchTerm) {
+  matches.clear();
+  currentMatch.clear();
+  const search = String(searchTerm || "").trim();
+  if (!search) return [];
+  const pattern = buildSearchRegex(search);
+  const list = [];
+
+  const scanNodeParts = parts => {
+    if (!parts.length) return;
+    const text = parts.map(node => node.data).join("");
+    let index = 0;
+    let offset = 0;
+    for (const match of text.matchAll(pattern)) {
+      const end = match.index + match[0].length;
+      while (offset + parts[index].length <= match.index) offset += parts[index++].length;
+      const range = new Range();
+      range.setStart(parts[index], match.index - offset);
+      while (offset + parts[index].length < end) offset += parts[index++].length;
+      range.setEnd(parts[index], end - offset);
+      matches.add(range);
+      list.push(range);
+    }
+  };
+
+  for (const child of article.childNodes) {
+    if (child.nodeType === 3) {
+      if (child.data) scanNodeParts([child]);
+      continue;
+    }
+    if (child.nodeType !== 1) continue;
+    const parts = [];
+    const walker = document.createTreeWalker(child, NodeFilter.SHOW_TEXT, {
+      acceptNode: node => node.parentElement?.closest("rt, rp, .code-toolbar, .code-expand, .mermaid-status, .mermaid-canvas, .katex-mathml, [aria-hidden]:not(.katex-html, .katex-html *)")
+        ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT
+    });
+    while (walker.nextNode()) parts.push(walker.currentNode);
+    scanNodeParts(parts);
+  }
+  return list;
+}
+
+function scrollRangeIntoView(selected) {
+  if (!selected) return;
+  selected.startContainer?.parentElement?.closest?.(".code-block.is-collapsed")?.querySelector?.(".code-expand")?.click();
+  const match = selected.getBoundingClientRect?.();
+  const view = manuscript.getBoundingClientRect?.();
+  if (!match || !view) return;
+  if (match.top < view.top + 16 || match.bottom > view.bottom - 16) {
+    manuscript.scrollTop += match.top - view.top - manuscript.clientHeight * .34;
+  }
+}
+
+function highlightInPageMatch(searchTerm, targetIndex = 0) {
+  const list = collectInPageMatches(searchTerm);
+  if (list.length === 0 || targetIndex < 0) return list.length;
+  const clamped = Math.max(0, Math.min(targetIndex, list.length - 1));
+  const selected = list[clamped];
+  currentMatch.add(selected);
+  scrollRangeIntoView(selected);
+  return list.length;
+}
+
+function selectRemoteFindEntry(index) {
+  if (index < 0 || index >= remoteFindEntries.length) return;
+  for (let i = 0; i < remoteFindEntries.length; i++) {
+    const active = i === index;
+    remoteFindEntries[i].button.classList.toggle("is-active", active);
+    if (active) remoteFindEntries[i].button.setAttribute("aria-current", "true");
+    else remoteFindEntries[i].button.removeAttribute("aria-current");
+  }
+  remoteFindIndex = index;
+  const item = remoteFindEntries[index];
+  item.button.scrollIntoView?.({ block: "nearest" });
+  const totalLabel = remoteFindTotal > remoteFindEntries.length
+    ? `${index + 1} / ${numberFormat.format(remoteFindTotal)}`
+    : `${index + 1} / ${remoteFindEntries.length}`;
+  byId("find-count").textContent = totalLabel;
+  findConfig.onSelectResult?.(item.hit, item.group, remoteFindQuery);
+}
+
+function renderRemoteFindResults(state, searchQuery, autoSelectFirst = false) {
+  if (!findResultsEl) return;
+  if (state?.loading) {
+    byId("find-count").textContent = "搜索中…";
+    byId("find-previous").disabled = byId("find-next").disabled = true;
+    findResultsEl.setAttribute("aria-busy", "true");
     return;
   }
-  matches.clear();
-  if (search) {
-    const pattern = new RegExp(RegExp.escape(search), "giu");
-    for (const block of article.children) {
-      const parts = [];
-      const walker = document.createTreeWalker(block, NodeFilter.SHOW_TEXT, {
-        acceptNode: node => node.parentElement?.closest("rt, rp, .code-toolbar, .code-expand, .mermaid-status, .mermaid-canvas, .katex-mathml, [aria-hidden]:not(.katex-html, .katex-html *)")
-          ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT
-      });
-      while (walker.nextNode()) parts.push(walker.currentNode);
-      const text = parts.map(node => node.data).join("");
-      let index = 0;
-      let offset = 0;
-      for (const match of text.matchAll(pattern)) {
-        const end = match.index + match[0].length;
-        while (offset + parts[index].length <= match.index) offset += parts[index++].length;
-        const range = new Range();
-        range.setStart(parts[index], match.index - offset);
-        while (offset + parts[index].length < end) offset += parts[index++].length;
-        range.setEnd(parts[index], end - offset);
-        matches.add(range);
+
+  findResultsEl.removeAttribute("aria-busy");
+  const groups = Array.isArray(state?.groups) ? state.groups : [];
+  const totalMatches = Number(state?.totalMatches) || 0;
+  remoteFindEntries = [];
+  remoteFindIndex = -1;
+  remoteFindQuery = state?.query || searchQuery || "";
+  remoteFindCompletedQuery = searchQuery;
+  remoteFindTotal = totalMatches;
+
+  const frag = document.createDocumentFragment();
+  if (totalMatches === 0 || groups.length === 0) {
+    const empty = element("div", "find-empty", `未找到「${remoteFindQuery}」`);
+    frag.append(empty);
+  } else {
+    for (const group of groups) {
+      const section = element("section", "find-group");
+      const head = element("div", "find-group-head");
+      const title = element("span", "find-group-title", group.title || `第 ${(group.spineIndex ?? 0) + 1} 节`);
+      const count = element("span", "find-group-count", `${numberFormat.format(group.totalInChapter || group.hits?.length || 0)} 处`);
+      head.append(title, count);
+      section.append(head);
+
+      for (const hit of group.hits || []) {
+        const idx = remoteFindEntries.length;
+        const btn = element("button", "find-hit");
+        btn.type = "button";
+        btn.setAttribute("role", "option");
+        const snippet = element("span", "find-hit-snippet");
+        if (hit.before) snippet.append(document.createTextNode(hit.before));
+        if (hit.match) snippet.append(element("mark", "find-hit-mark", hit.match));
+        if (hit.after) snippet.append(document.createTextNode(hit.after));
+        btn.append(snippet);
+        btn.addEventListener("click", () => selectRemoteFindEntry(idx));
+        section.append(btn);
+        remoteFindEntries.push({ hit, group, button: btn });
       }
+      frag.append(section);
+    }
+
+    if (state?.truncated) {
+      frag.append(element(
+        "div",
+        "find-truncated-note",
+        `已展示前 ${remoteFindEntries.length} 条（共 ${numberFormat.format(totalMatches)} 处），可输入更具体关键词缩小范围`
+      ));
     }
   }
+
+  findResultsEl.replaceChildren(frag);
+  findResultsEl.hidden = false;
+  panels.find?.classList?.add("has-results");
+  byId("find-count").textContent = totalMatches > 0 ? `${numberFormat.format(totalMatches)} 处` : "0 处";
+  byId("find-previous").disabled = byId("find-next").disabled = remoteFindEntries.length === 0;
+  if (autoSelectFirst && remoteFindEntries.length > 0) {
+    selectRemoteFindEntry(0);
+  }
+}
+
+function runRemoteScopeSearch(search, { jump = false, immediate = false } = {}) {
+  abortRemoteFind();
+  const ac = new AbortController();
+  scopeSearchAbortController = ac;
+  const scope = getActiveFindScope();
+
+  if (!search) {
+    clearRemoteFindResults();
+    matches.clear();
+    currentMatch.clear();
+    byId("find-count").textContent = "";
+    byId("find-previous").disabled = byId("find-next").disabled = true;
+    findConfig.onScopeSearch?.("", {
+      scopeId: scope?.id,
+      jump,
+      immediate: true,
+      signal: ac.signal,
+      setResults: () => {}
+    });
+    return;
+  }
+
+  findConfig.onScopeSearch(search, {
+    scopeId: scope?.id,
+    jump,
+    immediate,
+    signal: ac.signal,
+    setResults: state => {
+      if (ac.signal.aborted || !panels.find.open || !isRemoteFindScope()) return;
+      renderRemoteFindResults(state, search, Boolean(jump && immediate));
+    }
+  });
+}
+
+function findInPage(jump = false, immediate = false) {
+  const search = query.value.trim();
+  if (isRemoteFindScope()) {
+    runRemoteScopeSearch(search, { jump, immediate });
+    return;
+  }
+  if (!findConfig.scopes && typeof findConfig.onScopeSearch === "function" && findConfig.onScopeSearch(search, { jump }) === true) {
+    return;
+  }
+  clearRemoteFindResults();
+  collectInPageMatches(search);
   findIndex = jump ? 0 : Math.max(0, Math.min(findIndex, matches.size - 1));
   highlightMatch(jump);
 }
@@ -2020,16 +2312,24 @@ function highlightMatch(jump) {
   byId("find-previous").disabled = byId("find-next").disabled = matches.size === 0;
   if (!selected) return;
   currentMatch.add(selected);
-  if (jump) {
-    selected.startContainer.parentElement?.closest(".code-block.is-collapsed")?.querySelector(".code-expand")?.click();
-    const match = selected.getBoundingClientRect();
-    const view = manuscript.getBoundingClientRect();
-    if (match.top < view.top + 16 || match.bottom > view.bottom - 16)
-      manuscript.scrollTop += match.top - view.top - manuscript.clientHeight * .34;
-  }
+  if (jump) scrollRangeIntoView(selected);
 }
 
 function nextMatch(direction) {
+  if (isRemoteFindScope()) {
+    const search = query.value.trim();
+    if (!search) return;
+    if (remoteFindCompletedQuery !== search) {
+      runRemoteScopeSearch(search, { jump: true, immediate: true });
+      return;
+    }
+    if (remoteFindEntries.length === 0) return;
+    const nextIdx = remoteFindIndex < 0
+      ? (direction >= 0 ? 0 : remoteFindEntries.length - 1)
+      : (remoteFindIndex + direction + remoteFindEntries.length) % remoteFindEntries.length;
+    selectRemoteFindEntry(nextIdx);
+    return;
+  }
   if (!matches.size) return;
   findIndex = (findIndex + direction + matches.size) % matches.size;
   highlightMatch(true);
@@ -2230,7 +2530,9 @@ function showPanel(name, toggle = true) {
   if (panel === panels.find) {
     query.focus();
     query.select();
-    findInPage();
+    if (!(wasOpen && isRemoteFindScope() && remoteFindCompletedQuery === query.value.trim())) {
+      findInPage(false, true);
+    }
   }
 }
 
@@ -2347,7 +2649,7 @@ refPopoverJump.addEventListener("click", () => {
   jumpToTarget(targetId);
 });
 refPopoverCopy.addEventListener("click", async () => {
-  const text = await popoverState.entry?.getCopyText?.();
+  const text = popoverState.resolvedCopyText || await popoverState.entry?.getCopyText?.();
   if (!text) return;
   try {
     await navigator.clipboard.writeText(text);
@@ -2494,6 +2796,12 @@ query.addEventListener("keydown", event => {
 byId("find-previous").addEventListener("click", () => nextMatch(-1));
 byId("find-next").addEventListener("click", () => nextMatch(1));
 panels.find.addEventListener("close", () => {
+  const wasRemote = isRemoteFindScope();
+  abortRemoteFind();
+  if (wasRemote) {
+    findConfig.onScopeSearch?.("", { scopeId: "cancel", jump: false, immediate: true, signal: null, setResults: () => {} });
+  }
+  clearRemoteFindResults();
   matches.clear();
   currentMatch.clear();
 });
@@ -2524,7 +2832,17 @@ const readerHostApi = Object.freeze({
   registerPeekEntries,
   hideRefPopover,
   configureFind,
-  refreshFind: (jump = false) => { if (panels.find.open) findInPage(jump); },
+  refreshFind: (jump = false) => {
+    if (!panels.find.open) return;
+    if (isRemoteFindScope()) {
+      const search = query.value.trim();
+      if (search) highlightInPageMatch(search, -1);
+      return;
+    }
+    findInPage(jump);
+  },
+  highlightInPageMatch,
+  isFindOpen: () => Boolean(panels.find.open),
   clearFind
 });
 

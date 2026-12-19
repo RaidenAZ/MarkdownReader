@@ -252,18 +252,9 @@ public sealed class EpubDocumentPlugin : IDocumentPlugin, IWebResourcePlugin, IP
         {
             case "loadChapter":
             {
-                if (payload.ValueKind != JsonValueKind.Object)
+                if (!TryReadBookRequest(payload, epubSession, out var requestId))
                     return true;
 
-                var token = payload.TryGetProperty("bookToken", out var tokenEl) && tokenEl.ValueKind == JsonValueKind.String
-                    ? tokenEl.GetString()
-                    : null;
-                if (!string.Equals(token, epubSession.BookToken, StringComparison.Ordinal))
-                    return true;
-
-                var requestId = payload.TryGetProperty("requestId", out var reqEl) && reqEl.ValueKind == JsonValueKind.Number && reqEl.TryGetInt32(out var reqVal)
-                    ? reqVal
-                    : 0;
                 int? spineIndex = payload.TryGetProperty("spineIndex", out var idxEl) && idxEl.ValueKind == JsonValueKind.Number && idxEl.TryGetInt32(out var idxVal)
                     ? idxVal
                     : null;
@@ -292,6 +283,159 @@ public sealed class EpubDocumentPlugin : IDocumentPlugin, IWebResourcePlugin, IP
                     chapter,
                     targetFragment = fragment
                 });
+                return true;
+            }
+            case "fetchFragment":
+            {
+                if (!TryReadBookRequest(payload, epubSession, out var requestId))
+                    return true;
+
+                var href = payload.TryGetProperty("href", out var hrefEl) && hrefEl.ValueKind == JsonValueKind.String
+                    ? hrefEl.GetString()
+                    : null;
+                var fragment = payload.TryGetProperty("fragment", out var fragEl) && fragEl.ValueKind == JsonValueKind.String
+                    ? fragEl.GetString()
+                    : null;
+
+                CancellationTokenSource requestCts;
+                try
+                {
+                    requestCts = epubSession.BeginFragmentRequest(ct);
+                }
+                catch (Exception ex) when (ex is OperationCanceledException or ObjectDisposedException)
+                {
+                    return true;
+                }
+
+                try
+                {
+                    var result = await Task.Run(
+                        () => epubSession.ExtractFragment(href, fragment, requestCts.Token),
+                        requestCts.Token);
+                    if (requestCts.IsCancellationRequested || ct.IsCancellationRequested)
+                        return true;
+
+                    host.SendPluginMessage(PluginId, "fragment", new
+                    {
+                        bookToken = epubSession.BookToken,
+                        requestId,
+                        found = result.Found,
+                        href = result.Href,
+                        baseDir = result.BaseDir,
+                        chapterTitle = result.ChapterTitle,
+                        fragment = result.Fragment,
+                        html = result.Html
+                    });
+                }
+                catch (Exception ex) when (ex is OperationCanceledException or ObjectDisposedException)
+                {
+                    return true;
+                }
+                catch (Exception ex) when (ex is DocumentOpenException or InvalidDataException or IOException or UnauthorizedAccessException)
+                {
+                    if (!requestCts.IsCancellationRequested && !ct.IsCancellationRequested)
+                    {
+                        host.SendPluginMessage(PluginId, "fragment", new
+                        {
+                            bookToken = epubSession.BookToken,
+                            requestId,
+                            found = false,
+                            href,
+                            baseDir = (string?)null,
+                            chapterTitle = (string?)null,
+                            fragment,
+                            html = (string?)null
+                        });
+                    }
+                    return true;
+                }
+                finally
+                {
+                    epubSession.CompleteFragmentRequest(requestCts);
+                }
+                return true;
+            }
+            case "searchBook":
+            {
+                if (!TryReadBookRequest(payload, epubSession, out var requestId))
+                    return true;
+
+                var query = payload.TryGetProperty("query", out var queryEl) && queryEl.ValueKind == JsonValueKind.String
+                    ? queryEl.GetString()
+                    : string.Empty;
+
+                if (string.IsNullOrWhiteSpace(query))
+                {
+                    epubSession.CancelActiveSearch();
+                    return true;
+                }
+
+                CancellationTokenSource requestCts;
+                try
+                {
+                    requestCts = epubSession.BeginSearchRequest(ct);
+                }
+                catch (Exception ex) when (ex is OperationCanceledException or ObjectDisposedException)
+                {
+                    return true;
+                }
+
+                try
+                {
+                    var result = await Task.Run(
+                        () => epubSession.SearchBook(query, requestCts.Token),
+                        requestCts.Token);
+                    if (requestCts.IsCancellationRequested || ct.IsCancellationRequested)
+                        return true;
+
+                    host.SendPluginMessage(PluginId, "searchResults", new
+                    {
+                        bookToken = epubSession.BookToken,
+                        requestId,
+                        query = result.Query,
+                        totalMatches = result.TotalMatches,
+                        returnedMatches = result.ReturnedMatches,
+                        truncated = result.Truncated,
+                        groups = result.Groups.Select(g => new
+                        {
+                            spineIndex = g.SpineIndex,
+                            title = g.Title,
+                            totalInChapter = g.TotalInChapter,
+                            hits = g.Hits.Select(h => new
+                            {
+                                matchIndex = h.MatchIndex,
+                                before = h.Before,
+                                match = h.Match,
+                                after = h.After
+                            })
+                        })
+                    });
+                }
+                catch (Exception ex) when (ex is OperationCanceledException or ObjectDisposedException)
+                {
+                    return true;
+                }
+                catch (Exception ex) when (ex is DocumentOpenException or InvalidDataException or IOException or UnauthorizedAccessException)
+                {
+                    if (!requestCts.IsCancellationRequested && !ct.IsCancellationRequested)
+                    {
+                        host.SendPluginMessage(PluginId, "searchResults", new
+                        {
+                            bookToken = epubSession.BookToken,
+                            requestId,
+                            query = query.Trim(),
+                            totalMatches = 0,
+                            returnedMatches = 0,
+                            truncated = false,
+                            groups = Array.Empty<object>()
+                        });
+                    }
+                    return true;
+                }
+                finally
+                {
+                    epubSession.CompleteSearchRequest(requestCts);
+                }
                 return true;
             }
             case "saveProgress":
@@ -347,5 +491,26 @@ public sealed class EpubDocumentPlugin : IDocumentPlugin, IWebResourcePlugin, IP
             default:
                 return false;
         }
+    }
+
+    private static bool TryReadBookRequest(JsonElement payload, EpubDocumentSession session, out int requestId)
+    {
+        requestId = 0;
+        if (payload.ValueKind != JsonValueKind.Object)
+            return false;
+
+        var token = payload.TryGetProperty("bookToken", out var tokenEl) && tokenEl.ValueKind == JsonValueKind.String
+            ? tokenEl.GetString()
+            : null;
+        if (!string.Equals(token, session.BookToken, StringComparison.Ordinal))
+            return false;
+
+        if (payload.TryGetProperty("requestId", out var reqEl) &&
+            reqEl.ValueKind == JsonValueKind.Number &&
+            reqEl.TryGetInt32(out var reqVal))
+        {
+            requestId = reqVal;
+        }
+        return true;
     }
 }
