@@ -34,6 +34,7 @@ public sealed class EpubArchiveStore : IDisposable
     private readonly Dictionary<string, LinkedListNode<(string Key, byte[] Data)>> lruMap = new(StringComparer.Ordinal);
     private readonly LinkedList<(string Key, byte[] Data)> lruList = new();
     private long lruBytes;
+    private long tier2ArchiveOpenCount;
     private bool disposed;
 
     private EpubArchiveStore(
@@ -60,6 +61,9 @@ public sealed class EpubArchiveStore : IDisposable
     public int EntryCount => exactEntries.Count;
     public Encoding ArchiveEncoding => archiveEncoding;
     public IReadOnlyCollection<string> NormalizedPaths => exactEntries.Keys;
+    public long Tier2ArchiveOpenCount => Interlocked.Read(ref tier2ArchiveOpenCount);
+
+    public BatchReadScope OpenBatchReadScope() => new(this);
 
     public static EpubArchiveStore Open(string filePath, CancellationToken ct = default)
     {
@@ -237,6 +241,7 @@ public sealed class EpubArchiveStore : IDisposable
         byte[] bytes;
         try
         {
+            Interlocked.Increment(ref tier2ArchiveOpenCount);
             using var fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
             using var archive = new ZipArchive(fs, ZipArchiveMode.Read, leaveOpen: false, entryNameEncoding: archiveEncoding);
             var rawFullName = exactEntries[normalizedKey];
@@ -463,6 +468,118 @@ public sealed class EpubArchiveStore : IDisposable
         catch (ArgumentException)
         {
             return null;
+        }
+    }
+
+    private bool TryReadFromTier2Lru(string normalizedKey, int maxBytes, CancellationToken ct, out byte[]? bytes)
+    {
+        lock (sync)
+        {
+            ct.ThrowIfCancellationRequested();
+            ObjectDisposedException.ThrowIf(disposed, this);
+            if (lruMap.TryGetValue(normalizedKey, out var cachedNode))
+            {
+                var cached = cachedNode.Value.Data;
+                if (cached.Length > maxBytes)
+                {
+                    throw new DocumentOpenException(
+                        DocumentOpenErrorKind.SizeLimitExceeded,
+                        "电子书资源超出安全大小限制",
+                        $"条目 {normalizedKey} 解压体积超出上限（{Math.Max(1, maxBytes / (1024 * 1024))} MB）。");
+                }
+                bytes = cached;
+                return true;
+            }
+        }
+        bytes = null;
+        return false;
+    }
+
+    private void ThrowIfDisposed(CancellationToken ct)
+    {
+        lock (sync)
+        {
+            ct.ThrowIfCancellationRequested();
+            ObjectDisposedException.ThrowIf(disposed, this);
+        }
+    }
+
+    /// <summary>
+    /// Short-lived sequential reader for batch operations (e.g., cold full-book search).
+    /// Tier 1 reuses the in-memory ZipArchive; Tier 2 lazily opens a single FileStream + ZipArchive
+    /// for the duration of the scope without polluting the Tier 2 media LRU cache.
+    /// </summary>
+    public sealed class BatchReadScope : IDisposable
+    {
+        private readonly EpubArchiveStore store;
+        private FileStream? tier2Stream;
+        private ZipArchive? tier2Archive;
+        private bool scopeDisposed;
+
+        internal BatchReadScope(EpubArchiveStore store) => this.store = store;
+
+        public byte[]? TryReadEntryBytes(string? path, int maxBytes, CancellationToken ct = default)
+        {
+            ObjectDisposedException.ThrowIf(scopeDisposed, this);
+            if (store.isTier1InMemory)
+                return store.TryReadEntryBytes(path, maxBytes, ct);
+
+            if (!store.TryResolveEntryKey(path, out var normalizedKey))
+                return null;
+
+            if (store.TryReadFromTier2Lru(normalizedKey, maxBytes, ct, out var cached))
+                return cached;
+
+            store.ThrowIfDisposed(ct);
+
+            try
+            {
+                if (tier2Archive is null)
+                {
+                    Interlocked.Increment(ref store.tier2ArchiveOpenCount);
+                    var fs = new FileStream(store.filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                    try
+                    {
+                        var archive = new ZipArchive(fs, ZipArchiveMode.Read, leaveOpen: false, entryNameEncoding: store.archiveEncoding);
+                        tier2Stream = fs;
+                        tier2Archive = archive;
+                    }
+                    catch
+                    {
+                        fs.Dispose();
+                        throw;
+                    }
+                }
+
+                if (!store.exactEntries.TryGetValue(normalizedKey, out var rawFullName))
+                    return null;
+
+                var entry = tier2Archive.GetEntry(rawFullName)
+                    ?? throw new DocumentOpenException(
+                        DocumentOpenErrorKind.CorruptArchive,
+                        "电子书归档条目读取失败",
+                        $"无法定位归档条目：{normalizedKey}");
+                return CopyBounded(entry, normalizedKey, maxBytes, ct);
+            }
+            catch (InvalidDataException ex)
+            {
+                throw new DocumentOpenException(
+                    DocumentOpenErrorKind.CorruptArchive,
+                    "电子书归档已损坏",
+                    $"解压条目 {normalizedKey} 时发现归档损坏：{ex.Message}",
+                    innerException: ex);
+            }
+        }
+
+        public void Dispose()
+        {
+            if (scopeDisposed)
+                return;
+            scopeDisposed = true;
+            tier2Archive?.Dispose();
+            tier2Archive = null;
+            tier2Stream?.Dispose();
+            tier2Stream = null;
         }
     }
 

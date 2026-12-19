@@ -2100,6 +2100,36 @@ function clearFind() {
   byId("find-previous").disabled = byId("find-next").disabled = true;
 }
 
+const FIND_BLOCK_TAGS = new Set([
+  "p", "div", "li", "ul", "ol", "dl", "dt", "dd",
+  "h1", "h2", "h3", "h4", "h5", "h6",
+  "blockquote", "pre", "tr", "td", "th", "table", "thead", "tbody", "tfoot", "caption",
+  "aside", "section", "article", "header", "footer", "nav", "figure", "figcaption",
+  "hr", "br", "address", "main", "details", "summary"
+]);
+const SVG_SKIP_FIND_TAGS = new Set(["title", "desc", "defs", "metadata"]);
+const SKIP_FIND_CLASSES = ["code-toolbar", "code-expand", "mermaid-status", "mermaid-canvas", "katex-mathml"];
+const MAX_IN_PAGE_HIGHLIGHTS = 2000;
+let findMatchesTruncated = false;
+
+function isSkippedFindElement(el, inSvg) {
+  const tag = (el.localName || el.tagName || "").toLowerCase();
+  if (tag === "rt" || tag === "rp" || tag === "script" || tag === "style" || tag === "noscript" || tag === "template") return true;
+  if (inSvg && SVG_SKIP_FIND_TAGS.has(tag)) return true;
+  if (el.classList) {
+    for (const cls of SKIP_FIND_CLASSES) {
+      if (el.classList.contains(cls)) return true;
+    }
+  }
+  if (el.hasAttribute?.("aria-hidden")) {
+    const val = String(el.getAttribute("aria-hidden") ?? "").trim().toLowerCase();
+    if (val !== "false" && !el.classList?.contains("katex-html") && !el.closest?.(".katex-html")) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function buildSearchRegex(search) {
   const parts = search.split(/\s+/).filter(Boolean);
   if (parts.length > 1) {
@@ -2108,45 +2138,78 @@ function buildSearchRegex(search) {
   return new RegExp(RegExp.escape(search), "giu");
 }
 
-function collectInPageMatches(searchTerm) {
+function collectInPageMatches(searchTerm, targetIndex = -1) {
   matches.clear();
   currentMatch.clear();
+  findMatchesTruncated = false;
   const search = String(searchTerm || "").trim();
   if (!search) return [];
   const pattern = buildSearchRegex(search);
+  const maxCollect = Math.max(MAX_IN_PAGE_HIGHLIGHTS, targetIndex >= 0 ? targetIndex + 1 : 0);
   const list = [];
+  let parts = [];
 
-  const scanNodeParts = parts => {
-    if (!parts.length) return;
-    const text = parts.map(node => node.data).join("");
+  const scanNodeParts = segment => {
+    if (!segment.length) return;
+    const text = segment.map(node => node.data).join("");
     let index = 0;
     let offset = 0;
     for (const match of text.matchAll(pattern)) {
+      if (list.length >= maxCollect) {
+        findMatchesTruncated = true;
+        return;
+      }
       const end = match.index + match[0].length;
-      while (offset + parts[index].length <= match.index) offset += parts[index++].length;
+      while (offset + segment[index].length <= match.index) offset += segment[index++].length;
       const range = new Range();
-      range.setStart(parts[index], match.index - offset);
-      while (offset + parts[index].length < end) offset += parts[index++].length;
-      range.setEnd(parts[index], end - offset);
-      matches.add(range);
+      range.setStart(segment[index], match.index - offset);
+      while (offset + segment[index].length < end) offset += segment[index++].length;
+      range.setEnd(segment[index], end - offset);
+      if (matches.size < MAX_IN_PAGE_HIGHLIGHTS) matches.add(range);
+      else findMatchesTruncated = true;
       list.push(range);
     }
   };
 
-  for (const child of article.childNodes) {
-    if (child.nodeType === 3) {
-      if (child.data) scanNodeParts([child]);
-      continue;
-    }
-    if (child.nodeType !== 1) continue;
-    const parts = [];
-    const walker = document.createTreeWalker(child, NodeFilter.SHOW_TEXT, {
-      acceptNode: node => node.parentElement?.closest("rt, rp, .code-toolbar, .code-expand, .mermaid-status, .mermaid-canvas, .katex-mathml, [aria-hidden]:not(.katex-html, .katex-html *)")
-        ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT
-    });
-    while (walker.nextNode()) parts.push(walker.currentNode);
+  const flush = () => {
+    if (!parts.length) return;
     scanNodeParts(parts);
-  }
+    parts = [];
+  };
+
+  const walk = (node, inSvg) => {
+    if (list.length >= maxCollect) {
+      findMatchesTruncated = true;
+      return;
+    }
+    for (const child of node.childNodes || []) {
+      if (list.length >= maxCollect) {
+        findMatchesTruncated = true;
+        return;
+      }
+      if (child.nodeType === 3) {
+        if (child.data) parts.push(child);
+        continue;
+      }
+      if (child.nodeType !== 1) continue;
+      const tag = (child.localName || child.tagName || "").toLowerCase();
+      const childInSvg = inSvg || tag === "svg" || child.namespaceURI === "http://www.w3.org/2000/svg";
+      if (isSkippedFindElement(child, childInSvg)) {
+        if (FIND_BLOCK_TAGS.has(tag)) flush();
+        continue;
+      }
+      if (FIND_BLOCK_TAGS.has(tag)) {
+        flush();
+        walk(child, childInSvg);
+        flush();
+      } else {
+        walk(child, childInSvg);
+      }
+    }
+  };
+
+  walk(article, false);
+  flush();
   return list;
 }
 
@@ -2162,7 +2225,7 @@ function scrollRangeIntoView(selected) {
 }
 
 function highlightInPageMatch(searchTerm, targetIndex = 0) {
-  const list = collectInPageMatches(searchTerm);
+  const list = collectInPageMatches(searchTerm, targetIndex);
   if (list.length === 0 || targetIndex < 0) return list.length;
   const clamped = Math.max(0, Math.min(targetIndex, list.length - 1));
   const selected = list[clamped];
@@ -2208,7 +2271,10 @@ function renderRemoteFindResults(state, searchQuery, autoSelectFirst = false) {
   remoteFindTotal = totalMatches;
 
   const frag = document.createDocumentFragment();
-  if (totalMatches === 0 || groups.length === 0) {
+  if (state?.queryTooLong) {
+    const limit = Number(state.maxQueryLength) || 128;
+    frag.append(element("div", "find-empty", `关键词过长（全书检索上限 ${limit} 字），请缩短后重试`));
+  } else if (totalMatches === 0 || groups.length === 0) {
     const empty = element("div", "find-empty", `未找到「${remoteFindQuery}」`);
     frag.append(empty);
   } else {
@@ -2308,7 +2374,8 @@ function findInPage(jump = false, immediate = false) {
 function highlightMatch(jump) {
   currentMatch.clear();
   const selected = [...matches][findIndex];
-  byId("find-count").textContent = query.value.trim() ? `${selected ? findIndex + 1 : 0} / ${matches.size}` : "";
+  const totalText = findMatchesTruncated ? `${numberFormat.format(matches.size)}+` : `${matches.size}`;
+  byId("find-count").textContent = query.value.trim() ? `${selected ? findIndex + 1 : 0} / ${totalText}` : "";
   byId("find-previous").disabled = byId("find-next").disabled = matches.size === 0;
   if (!selected) return;
   currentMatch.add(selected);
@@ -2837,6 +2904,10 @@ const readerHostApi = Object.freeze({
     if (isRemoteFindScope()) {
       const search = query.value.trim();
       if (search) highlightInPageMatch(search, -1);
+      else {
+        matches.clear();
+        currentMatch.clear();
+      }
       return;
     }
     findInPage(jump);

@@ -15,6 +15,7 @@ public sealed class EpubDocumentSession : IDocumentSession
     private volatile int currentSpineIndex;
     private EpubChapterPayload? preloadedChapter;
     private EpubProgressState? preloadedProgress;
+    private CancellationTokenSource? chapterCts;
     private CancellationTokenSource? fragmentCts;
     private CancellationTokenSource? searchCts;
     private EpubBookSearchIndex? searchIndex;
@@ -156,6 +157,12 @@ public sealed class EpubDocumentSession : IDocumentSession
         return chapter;
     }
 
+    public CancellationTokenSource BeginChapterRequest(CancellationToken sessionCt) =>
+        ReplaceRequestCts(ref chapterCts, sessionCt);
+
+    public void CompleteChapterRequest(CancellationTokenSource requestCts) =>
+        ClearRequestCts(ref chapterCts, requestCts);
+
     public CancellationTokenSource BeginFragmentRequest(CancellationToken sessionCt) =>
         ReplaceRequestCts(ref fragmentCts, sessionCt);
 
@@ -280,6 +287,7 @@ public sealed class EpubDocumentSession : IDocumentSession
 
     public void Dispose()
     {
+        CancellationTokenSource? activeChapterCts;
         CancellationTokenSource? activeFragCts;
         CancellationTokenSource? activeSearchCts;
         EpubBookSearchIndex? activeSearchIndex;
@@ -290,6 +298,8 @@ public sealed class EpubDocumentSession : IDocumentSession
             disposed = true;
             preloadedChapter = null;
             preloadedProgress = null;
+            activeChapterCts = chapterCts;
+            chapterCts = null;
             activeFragCts = fragmentCts;
             fragmentCts = null;
             activeSearchCts = searchCts;
@@ -298,6 +308,10 @@ public sealed class EpubDocumentSession : IDocumentSession
             searchIndex = null;
             servedFontSizes.Clear();
             servedFontTotalBytes = 0;
+        }
+        if (activeChapterCts is not null)
+        {
+            try { activeChapterCts.Cancel(); } catch (ObjectDisposedException) { }
         }
         if (activeFragCts is not null)
         {

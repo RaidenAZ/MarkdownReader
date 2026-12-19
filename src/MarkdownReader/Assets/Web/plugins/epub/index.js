@@ -196,6 +196,8 @@ export function createRenderer(host) {
       onSelect: item => {
         if (!item) return;
         if (currentChapter && item.spineIndex === currentChapter.spineIndex) {
+          chapterRequestId++;
+          pendingSearchHighlight = null;
           if (item.fragment) {
             scrollToEpubFragment(item.fragment, true);
           } else {
@@ -734,6 +736,7 @@ export function createRenderer(host) {
     if (!hit || !group || !searchQuery) return;
     searchHighlightToken++;
     if (currentChapter && currentChapter.spineIndex === group.spineIndex) {
+      chapterRequestId++;
       pendingSearchHighlight = null;
       host.highlightInPageMatch?.(searchQuery, hit.matchIndex);
       syncActiveTocHighlight();
@@ -797,6 +800,8 @@ export function createRenderer(host) {
         if (!targetPath) return;
 
         if (targetPath.toLowerCase() === (currentChapter.href || "").toLowerCase()) {
+          chapterRequestId++;
+          pendingSearchHighlight = null;
           if (fragment) scrollToEpubFragment(fragment, true);
           else host.setScrollTop(0);
           syncActiveTocHighlight();

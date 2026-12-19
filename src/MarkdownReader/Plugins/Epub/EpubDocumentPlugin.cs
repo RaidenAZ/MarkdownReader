@@ -265,24 +265,40 @@ public sealed class EpubDocumentPlugin : IDocumentPlugin, IWebResourcePlugin, IP
                     ? fragEl.GetString()
                     : null;
 
-                EpubChapterPayload chapter;
+                CancellationTokenSource requestCts;
                 try
                 {
-                    chapter = await Task.Run(() => epubSession.LoadChapter(spineIndex, href, ct), ct);
+                    requestCts = epubSession.BeginChapterRequest(ct);
                 }
-                catch (ObjectDisposedException)
+                catch (Exception ex) when (ex is OperationCanceledException or ObjectDisposedException)
                 {
                     return true;
                 }
-                ct.ThrowIfCancellationRequested();
 
-                host.SendPluginMessage(PluginId, "chapter", new
+                try
                 {
-                    bookToken = epubSession.BookToken,
-                    requestId,
-                    chapter,
-                    targetFragment = fragment
-                });
+                    var chapter = await Task.Run(
+                        () => epubSession.LoadChapter(spineIndex, href, requestCts.Token),
+                        requestCts.Token);
+                    if (requestCts.IsCancellationRequested || ct.IsCancellationRequested)
+                        return true;
+
+                    host.SendPluginMessage(PluginId, "chapter", new
+                    {
+                        bookToken = epubSession.BookToken,
+                        requestId,
+                        chapter,
+                        targetFragment = fragment
+                    });
+                }
+                catch (Exception ex) when (ex is OperationCanceledException or ObjectDisposedException)
+                {
+                    return true;
+                }
+                finally
+                {
+                    epubSession.CompleteChapterRequest(requestCts);
+                }
                 return true;
             }
             case "fetchFragment":
@@ -361,12 +377,31 @@ public sealed class EpubDocumentPlugin : IDocumentPlugin, IWebResourcePlugin, IP
                     return true;
 
                 var query = payload.TryGetProperty("query", out var queryEl) && queryEl.ValueKind == JsonValueKind.String
-                    ? queryEl.GetString()
+                    ? queryEl.GetString() ?? string.Empty
                     : string.Empty;
+
+                // Explicit empty string is the frontend cancel signal; any non-empty whitespace (e.g. U+0085) MUST reply so loading UI never hangs
+                if (query.Length == 0)
+                {
+                    epubSession.CancelActiveSearch();
+                    return true;
+                }
 
                 if (string.IsNullOrWhiteSpace(query))
                 {
                     epubSession.CancelActiveSearch();
+                    host.SendPluginMessage(PluginId, "searchResults", new
+                    {
+                        bookToken = epubSession.BookToken,
+                        requestId,
+                        query = string.Empty,
+                        totalMatches = 0,
+                        returnedMatches = 0,
+                        truncated = false,
+                        queryTooLong = false,
+                        maxQueryLength = EpubBookSearchIndex.MaxQueryLength,
+                        groups = Array.Empty<object>()
+                    });
                     return true;
                 }
 
@@ -396,6 +431,8 @@ public sealed class EpubDocumentPlugin : IDocumentPlugin, IWebResourcePlugin, IP
                         totalMatches = result.TotalMatches,
                         returnedMatches = result.ReturnedMatches,
                         truncated = result.Truncated,
+                        queryTooLong = result.QueryTooLong,
+                        maxQueryLength = result.MaxQueryLength,
                         groups = result.Groups.Select(g => new
                         {
                             spineIndex = g.SpineIndex,
@@ -415,7 +452,7 @@ public sealed class EpubDocumentPlugin : IDocumentPlugin, IWebResourcePlugin, IP
                 {
                     return true;
                 }
-                catch (Exception ex) when (ex is DocumentOpenException or InvalidDataException or IOException or UnauthorizedAccessException)
+                catch (Exception ex) when (ex is DocumentOpenException or InvalidDataException or IOException or UnauthorizedAccessException or ArgumentException or InvalidOperationException or NotSupportedException)
                 {
                     if (!requestCts.IsCancellationRequested && !ct.IsCancellationRequested)
                     {
@@ -427,6 +464,8 @@ public sealed class EpubDocumentPlugin : IDocumentPlugin, IWebResourcePlugin, IP
                             totalMatches = 0,
                             returnedMatches = 0,
                             truncated = false,
+                            queryTooLong = false,
+                            maxQueryLength = EpubBookSearchIndex.MaxQueryLength,
                             groups = Array.Empty<object>()
                         });
                     }
