@@ -44,6 +44,7 @@ public sealed class PortableState
     public List<string> Recent { get; set; } = [];
     public Dictionary<string, double> ReadingProgress { get; set; } = new(StringComparer.OrdinalIgnoreCase);
     public string? Workspace { get; set; }
+    public bool SidebarOpen { get; set; } = true;
     public WindowPlacement? Window { get; set; }
     public ReadingSettings Reading { get; set; } = new();
 }

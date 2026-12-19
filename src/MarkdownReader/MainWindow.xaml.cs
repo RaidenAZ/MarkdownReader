@@ -4,8 +4,10 @@ using System.Runtime.InteropServices;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Windows;
+using System.Windows.Automation;
 using System.Windows.Controls;
 using System.Windows.Input;
+using System.Windows.Interop;
 using System.Windows.Markup;
 using System.Windows.Media;
 using System.Windows.Media.Animation;
@@ -23,12 +25,19 @@ public partial class MainWindow : FluentWindow
 {
     private const string CanvasUrl = "https://folio.local/index.html";
     private const string MediaUrl = "https://media.folio.local/image";
+    private const double SidebarExpandedWidth = 228;
+    private const double SheetOuterMargin = 8;
+    private const double SidebarInsetDip = SidebarExpandedWidth - SheetOuterMargin;
+    private const int WmSettingChange = 0x001A;
+    private const int WmDwmColorizationColorChanged = 0x0320;
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
     private static readonly HashSet<string> ImageTypes = new(StringComparer.OrdinalIgnoreCase)
         { ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".bmp", ".ico", ".avif" };
     private readonly PortableStateService storage = new();
+    private readonly SystemAccentService accentService = new();
     private readonly PortableState state;
     private readonly string? startupPath;
+    private HwndSource? windowSource;
     private LiveFileWatcherService? documentWatcher;
     private LiveFileWatcherService? workspaceWatcher;
     private LiveFileWatcherService? mediaWatcher;
@@ -41,6 +50,10 @@ public partial class MainWindow : FluentWindow
     private bool followsSystem;
     private bool applyingTheme;
     private bool documentReloadPending;
+    private bool sidebarOpen = true;
+    private int lastRegionLeft = -1;
+    private int lastRegionWidth = -1;
+    private int lastRegionHeight = -1;
     private DispatcherTimer? hoverTimer;
     private SidebarHover? sidebarHover;
 
@@ -59,6 +72,7 @@ public partial class MainWindow : FluentWindow
         this.startupPath = startupPath;
         state = storage.Load();
         InitializeComponent();
+        SetSidebarOpen(state.SidebarOpen, animate: false, persist: false);
         ApplyTheme(watchSystem: false);
         if (state.Window is { } placement &&
             new Rect(placement.Left, placement.Top, Math.Max(0, placement.Width), Math.Max(0, placement.Height))
@@ -77,6 +91,12 @@ public partial class MainWindow : FluentWindow
     {
         Loaded -= InitializeWindow;
         ApplicationThemeManager.Changed += OnThemeChanged;
+        accentService.Changed += OnSystemAccentChanged;
+        if (PresentationSource.FromVisual(this) is HwndSource source)
+        {
+            windowSource = source;
+            windowSource.AddHook(OnWindowMessage);
+        }
         if (state.Reading.Theme == "system")
             _ = Dispatcher.InvokeAsync(SyncSystemThemeWatcher, DispatcherPriority.Loaded);
 
@@ -90,6 +110,7 @@ public partial class MainWindow : FluentWindow
             core.Settings.AreHostObjectsAllowed = false;
             core.Settings.AreDefaultScriptDialogsEnabled = false;
             core.Settings.AreBrowserAcceleratorKeysEnabled = false;
+            core.Settings.IsStatusBarEnabled = false;
             core.SetVirtualHostNameToFolderMapping("folio.local", System.IO.Path.Combine(AppContext.BaseDirectory, "Assets", "Web"),
                 CoreWebView2HostResourceAccessKind.Deny);
             core.NavigationStarting += (_, navigation) => navigation.Cancel = navigation.Uri.Split('#')[0] != CanvasUrl;
@@ -108,7 +129,7 @@ public partial class MainWindow : FluentWindow
         }
 
         if (state.Workspace is { } folder && Directory.Exists(folder))
-            await OpenWorkspace(folder);
+            await OpenWorkspace(folder, revealSidebar: false);
         if (!string.IsNullOrWhiteSpace(startupPath))
             await Import(startupPath);
     }
@@ -136,6 +157,7 @@ public partial class MainWindow : FluentWindow
         try
         {
             ApplicationThemeManager.Apply(theme);
+            ApplicationAccentColorManager.Apply(accentService.Current.Base, theme);
         }
         finally
         {
@@ -144,10 +166,50 @@ public partial class MainWindow : FluentWindow
         UpdateTheme(theme);
     }
 
+    private void ApplyAccentToWpf(ApplicationTheme theme)
+    {
+        applyingTheme = true;
+        try
+        {
+            ApplicationAccentColorManager.Apply(accentService.Current.Base, theme);
+        }
+        finally
+        {
+            applyingTheme = false;
+        }
+    }
+
+    private void OnSystemAccentChanged(SystemAccentPalette palette)
+    {
+        _ = Dispatcher.InvokeAsync(() =>
+        {
+            ApplyAccentToWpf(ApplicationThemeManager.GetAppTheme());
+            SendSettings();
+        });
+    }
+
+    private IntPtr OnWindowMessage(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
+    {
+        if (msg == WmDwmColorizationColorChanged)
+        {
+            accentService.Refresh();
+        }
+        else if (msg == WmSettingChange)
+        {
+            var setting = lParam != IntPtr.Zero ? Marshal.PtrToStringUni(lParam) : null;
+            if (setting is null or "ImmersiveColorSet")
+                accentService.Refresh();
+        }
+        return IntPtr.Zero;
+    }
+
     private void OnThemeChanged(ApplicationTheme theme, Color accent)
     {
         if (!applyingTheme)
+        {
+            ApplyAccentToWpf(theme);
             UpdateTheme(theme);
+        }
     }
 
     private void UpdateTheme(ApplicationTheme theme)
@@ -181,12 +243,22 @@ public partial class MainWindow : FluentWindow
             Canvas.CoreWebView2.PostWebMessageAsJson(JsonSerializer.Serialize(message, Json));
     }
 
-    private void SendSettings() => Send(new
+    private void SendSettings()
     {
-        type = "settings",
-        reading = state.Reading,
-        dark = ApplicationThemeManager.GetAppTheme() == ApplicationTheme.Dark
-    });
+        var palette = accentService.Current;
+        Send(new
+        {
+            type = "settings",
+            reading = state.Reading,
+            dark = ApplicationThemeManager.GetAppTheme() == ApplicationTheme.Dark,
+            sidebarInset = sidebarOpen ? (int)SidebarInsetDip : 0,
+            accent = new
+            {
+                light = palette.Light,
+                dark = palette.Dark
+            }
+        });
+    }
 
     private async void ReceiveMessage(object? sender, CoreWebView2WebMessageReceivedEventArgs args)
     {
@@ -494,7 +566,7 @@ public partial class MainWindow : FluentWindow
         }
     }
 
-    private async Task OpenWorkspace(string path, bool refresh = false)
+    private async Task OpenWorkspace(string path, bool refresh = false, bool revealSidebar = true)
     {
         if (!refresh)
         {
@@ -513,7 +585,8 @@ public partial class MainWindow : FluentWindow
                 workspaceWatcher = new LiveFileWatcherService(path, "*", true,
                     NotifyFilters.FileName | NotifyFilters.DirectoryName, async () => await OpenWorkspace(path, refresh: true));
                 state.Workspace = path;
-                Sidebar.Visibility = Visibility.Visible;
+                if (revealSidebar && !sidebarOpen)
+                    SetSidebarOpen(true, animate: true, persist: false);
                 SaveState();
             }
             workspace = entries;
@@ -900,6 +973,7 @@ public partial class MainWindow : FluentWindow
         var bounds = RestoreBounds;
         if (!bounds.IsEmpty)
             state.Window = new WindowPlacement(bounds.Left, bounds.Top, bounds.Width, bounds.Height, WindowState == WindowState.Maximized);
+        state.SidebarOpen = sidebarOpen;
         SaveState();
 
         if (followsSystem)
@@ -915,6 +989,10 @@ public partial class MainWindow : FluentWindow
         documentRequest++;
         workspaceRequest++;
         canvasReady = false;
+        windowSource?.RemoveHook(OnWindowMessage);
+        windowSource = null;
+        accentService.Changed -= OnSystemAccentChanged;
+        accentService.Dispose();
         ApplicationThemeManager.Changed -= OnThemeChanged;
         documentWatcher?.Dispose();
         workspaceWatcher?.Dispose();
@@ -946,12 +1024,72 @@ public partial class MainWindow : FluentWindow
         if (args.NewValue is TreeViewItem { Tag: WorkspaceEntry { IsFile: true } entry })
             await OpenDocument(entry.Path);
     }
-    private void ToggleSidebar(object sender, RoutedEventArgs args)
+    private void ToggleSidebar(object sender, RoutedEventArgs args) => SetSidebarOpen(!sidebarOpen, animate: true);
+
+    private void SetSidebarOpen(bool open, bool animate, bool persist = true)
     {
         HideSidebarHover();
-        var show = Sidebar.Visibility != Visibility.Visible;
-        Sidebar.Visibility = show ? Visibility.Visible : Visibility.Collapsed;
-        SheetContainer.Margin = show ? new Thickness(0, 0, 8, 8) : new Thickness(8, 0, 8, 8);
+        sidebarOpen = open;
+        if (state.SidebarOpen != open)
+        {
+            state.SidebarOpen = open;
+            if (persist)
+                SaveState();
+        }
+
+        var label = open ? "隐藏侧栏" : "展开侧栏";
+        SidebarToggleButton.ToolTip = $"{label} (Ctrl+B)";
+        AutomationProperties.SetName(SidebarToggleButton, label);
+
+        var reduceMotion = !animate || !SystemParameters.ClientAreaAnimation;
+
+        // Single-shot layout & Win32 clip update: zero per-frame SetWindowRgn calls during prose transition.
+        SidebarHost.Visibility = open ? Visibility.Visible : Visibility.Collapsed;
+        SidebarHost.IsHitTestVisible = open;
+        SheetContainer.Margin = open
+            ? new Thickness(SidebarExpandedWidth, 0, SheetOuterMargin, SheetOuterMargin)
+            : new Thickness(SheetOuterMargin, 0, SheetOuterMargin, SheetOuterMargin);
+        UpdateCanvasRegion();
+
+        Send(new { type = "sidebar", open, inset = open ? (int)SidebarInsetDip : 0, instant = reduceMotion });
+
+        var targetScaleY = open ? 1.0 : 0.52;
+        var targetOffsetX = open ? 0.0 : -1.2;
+        if (reduceMotion)
+        {
+            SidebarDividerScale.BeginAnimation(ScaleTransform.ScaleYProperty, null);
+            SidebarDividerOffset.BeginAnimation(TranslateTransform.XProperty, null);
+            SidebarSlide.BeginAnimation(TranslateTransform.XProperty, null);
+            Sidebar.BeginAnimation(OpacityProperty, null);
+            SidebarDividerScale.ScaleY = targetScaleY;
+            SidebarDividerOffset.X = targetOffsetX;
+            SidebarSlide.X = 0;
+            Sidebar.Opacity = 1;
+            return;
+        }
+
+        var ease = new CubicEase { EasingMode = EasingMode.EaseOut };
+        var iconDuration = TimeSpan.FromMilliseconds(140);
+        SidebarDividerScale.BeginAnimation(ScaleTransform.ScaleYProperty,
+            new DoubleAnimation { To = targetScaleY, Duration = iconDuration, EasingFunction = ease });
+        SidebarDividerOffset.BeginAnimation(TranslateTransform.XProperty,
+            new DoubleAnimation { To = targetOffsetX, Duration = iconDuration, EasingFunction = ease });
+
+        if (open)
+        {
+            var revealDuration = TimeSpan.FromMilliseconds(150);
+            SidebarSlide.BeginAnimation(TranslateTransform.XProperty,
+                new DoubleAnimation { From = -12, To = 0, Duration = revealDuration, EasingFunction = ease });
+            Sidebar.BeginAnimation(OpacityProperty,
+                new DoubleAnimation { From = 0.25, To = 1, Duration = revealDuration, EasingFunction = ease });
+        }
+        else
+        {
+            SidebarSlide.BeginAnimation(TranslateTransform.XProperty, null);
+            Sidebar.BeginAnimation(OpacityProperty, null);
+            SidebarSlide.X = 0;
+            Sidebar.Opacity = 1;
+        }
     }
     private void OpenFind(object sender, RoutedEventArgs args) => Send(new { type = "panel", panel = "find" });
     private void OpenTypography(object sender, RoutedEventArgs args) => Send(new { type = "panel", panel = "typography" });
@@ -993,10 +1131,16 @@ public partial class MainWindow : FluentWindow
         if (handle == IntPtr.Zero || Canvas.ActualWidth <= 0 || Canvas.ActualHeight <= 0)
             return;
         var dpi = VisualTreeHelper.GetDpi(Canvas);
-        var width = Math.Max(1, (int)Math.Ceiling(Canvas.ActualWidth * dpi.DpiScaleX));
+        var left = sidebarOpen ? (int)Math.Round(SidebarInsetDip * dpi.DpiScaleX) : 0;
+        var width = Math.Max(left + 1, (int)Math.Ceiling(Canvas.ActualWidth * dpi.DpiScaleX));
         var height = Math.Max(1, (int)Math.Ceiling(Canvas.ActualHeight * dpi.DpiScaleY));
+        if (left == lastRegionLeft && width == lastRegionWidth && height == lastRegionHeight)
+            return;
+        lastRegionLeft = left;
+        lastRegionWidth = width;
+        lastRegionHeight = height;
         var diameter = Math.Max(2, (int)Math.Round(18 * dpi.DpiScaleX));
-        var region = CreateRoundRectRgn(0, 0, width + 1, height + 1, diameter, diameter);
+        var region = CreateRoundRectRgn(left, 0, width + 1, height + 1, diameter, diameter);
         if (region == IntPtr.Zero)
             return;
         if (SetWindowRgn(handle, region, true) == 0)

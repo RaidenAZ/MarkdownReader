@@ -28,6 +28,12 @@ const lightboxStage = byId("lightbox-stage");
 const lightboxContent = byId("lightbox-content");
 const lightboxScale = byId("lightbox-scale");
 const lightboxCaption = byId("lightbox-caption");
+const refPopover = byId("ref-popover");
+const refPopoverIndex = byId("ref-popover-index");
+const refPopoverMeta = byId("ref-popover-meta");
+const refPopoverBody = byId("ref-popover-body");
+const refPopoverCopy = byId("ref-popover-copy");
+const refPopoverJump = byId("ref-popover-jump");
 const notice = byId("notice");
 const matches = new Highlight();
 const currentMatch = new Highlight();
@@ -38,7 +44,15 @@ let activeDocument;
 let blocks = [];
 let headings = [];
 let activeMacros = {};
+let peekRegistry = new Map();
+let lastFootnoteReturn = new Map();
+let popoverState = { trigger: null, entry: null, showTimer: null, hideTimer: null };
 let reading = { theme: "system", font: "sans", fontSize: 17, contentWidth: 820, outlineOpen: true, autoPromoteRecent: false, rememberProgress: false, bodyFont: "", codeFont: "" };
+let activeAccent;
+let sidebarInset = 220;
+let sidebarAnchorFrame = 0;
+const reduceMotionQuery = window.matchMedia("(prefers-reduced-motion: reduce)");
+const visibleWidth = () => Math.max(0, window.innerWidth - sidebarInset);
 let findIndex = -1;
 let noticeTimer;
 let widthToastTimer;
@@ -47,7 +61,7 @@ let scrollFrame;
 let mermaidLoader;
 let mermaidTheme;
 let mermaidCounter = 0;
-let lightboxState = { scale: 1, x: 0, y: 0 };
+let lightboxState = { scale: 1, x: 0, y: 0, baseWidth: 0, baseHeight: 0, node: null };
 let anchorSession;
 let mediaTick = "";
 let scrollEpoch = 0;
@@ -179,50 +193,199 @@ function configureMermaid(mermaid, dark) {
   const mode = dark ? "dark" : "light";
   if (mermaidTheme === mode) return;
   mermaidTheme = mode;
+  const palette = dark ? {
+    nodeBg: "#212630",
+    nodeBorder: "#3d4656",
+    text: "#e6ebf2",
+    title: "#cbd5e1",
+    muted: "#9aa6b8",
+    clusterBg: "#1a1e26",
+    clusterBorder: "#323a48",
+    tertiaryBg: "#252b37",
+    line: "#8b98ad",
+    edgeBg: "#1d222b",
+    edgeBorder: "#343d4d"
+  } : {
+    nodeBg: "#ffffff",
+    nodeBorder: "#cbd5e1",
+    text: "#1f2329",
+    title: "#334155",
+    muted: "#475569",
+    clusterBg: "#f8fafc",
+    clusterBorder: "#d8e0ea",
+    tertiaryBg: "#f1f5f9",
+    line: "#64748b",
+    edgeBg: "#ffffff",
+    edgeBorder: "#dce3ec"
+  };
+
   mermaid.initialize({
     startOnLoad: false,
     securityLevel: "strict",
     suppressErrorRendering: true,
+    look: "classic",
+    fontSize: 13,
+    flowchart: {
+      look: "classic",
+      useMaxWidth: true,
+      wrappingWidth: 360,
+      padding: 12,
+      nodeSpacing: 40,
+      rankSpacing: 52,
+      diagramPadding: 16,
+      subGraphTitleMargin: { top: 10, bottom: 14 }
+    },
+    sequence: {
+      look: "classic",
+      useMaxWidth: true
+    },
     theme: "base",
-    themeVariables: dark ? {
-      darkMode: true,
+    themeVariables: {
+      darkMode: dark,
       background: "transparent",
-      primaryColor: "#252c38",
-      primaryTextColor: "#e7eaf0",
-      primaryBorderColor: "#4b5568",
-      lineColor: "#8b98ad",
-      secondaryColor: "#1d2430",
-      tertiaryColor: "#1a202b",
-      fontFamily: "Segoe UI Variable Text, Microsoft YaHei UI, sans-serif"
-    } : {
-      darkMode: false,
-      background: "transparent",
-      primaryColor: "#f3f6fb",
-      primaryTextColor: "#1f2329",
-      primaryBorderColor: "#cbd5e1",
-      lineColor: "#64748b",
-      secondaryColor: "#f8fafc",
-      tertiaryColor: "#f1f5f9",
-      fontFamily: "Segoe UI Variable Text, Microsoft YaHei UI, sans-serif"
-    }
+      mainBkg: palette.nodeBg,
+      primaryColor: palette.nodeBg,
+      primaryTextColor: palette.text,
+      primaryBorderColor: palette.nodeBorder,
+      nodeBorder: palette.nodeBorder,
+      secondaryColor: palette.clusterBg,
+      secondaryTextColor: palette.text,
+      secondaryBorderColor: palette.clusterBorder,
+      clusterBkg: palette.clusterBg,
+      clusterBorder: palette.clusterBorder,
+      tertiaryColor: palette.tertiaryBg,
+      tertiaryTextColor: palette.text,
+      tertiaryBorderColor: palette.clusterBorder,
+      titleColor: palette.title,
+      lineColor: palette.line,
+      defaultLinkColor: palette.line,
+      arrowheadColor: palette.line,
+      edgeLabelBackground: palette.edgeBg,
+      strokeWidth: 1.25,
+      dropShadow: "none",
+      fontSize: "13px",
+      fontFamily: '"Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", sans-serif'
+    },
+    themeCSS: `
+      .node rect, .node polygon, .node circle, .node ellipse, .node path {
+        stroke-width: 1px !important;
+        filter: none !important;
+      }
+      .node rect { rx: 4px; ry: 4px; }
+      .cluster rect {
+        rx: 6px;
+        ry: 6px;
+        stroke-width: 1px !important;
+        filter: none !important;
+      }
+      .cluster-label {
+        font-weight: 600;
+        font-size: 12.5px;
+        letter-spacing: 0.01em;
+      }
+      .nodeLabel {
+        font-size: 13px;
+        line-height: 1.45;
+      }
+      .edgePaths path, .flowchart-link {
+        stroke-width: 1.25px !important;
+      }
+      .edgeLabel {
+        font-size: 11.5px;
+        line-height: 1.35;
+        color: ${palette.muted};
+      }
+      .edgeLabel p {
+        margin: 0;
+        padding: 0;
+        background-color: transparent !important;
+      }
+      .edgeLabel .labelBkg {
+        background-color: ${palette.edgeBg} !important;
+        border: 1px solid ${palette.edgeBorder};
+        border-radius: 4px;
+        padding: 2px 7px;
+        opacity: 1 !important;
+      }
+      .edgeLabel rect {
+        fill: ${palette.edgeBg} !important;
+        stroke: ${palette.edgeBorder};
+        stroke-width: 1px;
+        opacity: 1 !important;
+        rx: 4px;
+        ry: 4px;
+      }
+    `
   });
+}
+
+function parseMermaidSvg(svg) {
+  const xmlDoc = new DOMParser().parseFromString(svg, "image/svg+xml");
+  const xmlRoot = xmlDoc.documentElement;
+  if (xmlRoot?.tagName.toLowerCase() === "svg" && !xmlDoc.querySelector("parsererror")) {
+    if (xmlRoot.querySelector("script")) throw new Error("Unsafe SVG");
+    return xmlRoot;
+  }
+  const htmlDoc = new DOMParser().parseFromString(svg, "text/html");
+  const svgEl = htmlDoc.body?.querySelector("svg");
+  if (svgEl?.namespaceURI === "http://www.w3.org/2000/svg") {
+    if (svgEl.querySelector("script")) throw new Error("Unsafe SVG");
+    return svgEl;
+  }
+  throw new Error("Invalid SVG");
+}
+
+function formatMermaidError(error) {
+  const raw = String(error?.message || error || "").trim();
+  const lineMatch = raw.match(/(?:Lexical|Parse|Syntax)\s+error\s+on\s+line\s+(\d+)/i)
+    || raw.match(/\bline\s+(\d+)\b/i);
+  if (lineMatch) {
+    return {
+      text: `图表语法错误（第 ${lineMatch[1]} 行），已回退显示源码`,
+      detail: raw
+    };
+  }
+  if (/No diagram type detected/i.test(raw)) {
+    return {
+      text: "未识别的 Mermaid 图表类型，已回退显示源码",
+      detail: raw
+    };
+  }
+  if (/Invalid SVG|Unsafe SVG/i.test(raw)) {
+    return {
+      text: "图表渲染输出异常，已回退显示源码",
+      detail: raw
+    };
+  }
+  return {
+    text: "图表语法暂未闭合或有误，已回退显示源码",
+    detail: raw
+  };
 }
 
 async function renderMermaidCanvas(frame, source) {
   const canvas = frame.querySelector(".mermaid-canvas");
+  const status = frame.querySelector(".mermaid-status");
   const dark = document.documentElement.dataset.theme === "dark";
+  const token = String(++mermaidCounter);
+  frame.dataset.mermaidToken = token;
   try {
     const mermaid = await loadMermaid();
     configureMermaid(mermaid, dark);
-    const { svg } = await mermaid.render(`folio-mmd-${++mermaidCounter}`, source);
-    if (!frame.isConnected) return;
-    const parsed = new DOMParser().parseFromString(svg, "image/svg+xml").documentElement;
-    if (parsed.tagName.toLowerCase() !== "svg") throw new Error("Invalid SVG");
+    const { svg } = await mermaid.render(`folio-mmd-${token}`, source);
+    if (!frame.isConnected || frame.dataset.mermaidToken !== token) return;
+    const parsed = parseMermaidSvg(svg);
     canvas.replaceChildren(document.importNode(parsed, true));
     frame.classList.remove("is-error");
+    if (status) status.title = "";
     if (frame.dataset.manualSource !== "true") frame.classList.remove("is-source");
-  } catch {
-    if (!frame.isConnected) return;
+  } catch (error) {
+    if (!frame.isConnected || frame.dataset.mermaidToken !== token) return;
+    if (status) {
+      const info = formatMermaidError(error);
+      status.textContent = info.text;
+      status.title = info.detail;
+    }
     frame.classList.add("is-error", "is-source");
   }
 }
@@ -233,10 +396,34 @@ function refreshMermaidDiagrams() {
   }
 }
 
+function createCodeToolbar(items) {
+  const toolbar = element("div", "code-toolbar");
+  const tray = element("div", "code-toolbar-items");
+  const inner = element("div", "code-toolbar-inner");
+  inner.append(...items);
+  tray.append(inner);
+
+  const dockToggle = element("button", "code-tool code-dock-toggle");
+  dockToggle.type = "button";
+  dockToggle.title = "贴边收起工具栏";
+  dockToggle.setAttribute("aria-label", dockToggle.title);
+  dockToggle.setAttribute("aria-expanded", "true");
+  dockToggle.append(iconSvg(["M6.2 4.2L10 8L6.2 11.8"]));
+  dockToggle.addEventListener("click", event => {
+    const docked = toolbar.classList.toggle("is-docked");
+    dockToggle.title = docked ? "展开工具栏" : "贴边收起工具栏";
+    dockToggle.setAttribute("aria-label", dockToggle.title);
+    dockToggle.setAttribute("aria-expanded", String(!docked));
+    if (event.detail > 0) dockToggle.blur();
+  });
+
+  toolbar.append(tray, dockToggle);
+  return { toolbar, inner };
+}
+
 function renderMermaid(source) {
   const frame = element("div", "mermaid-block");
   frame.dataset.mermaidSource = source;
-  const toolbar = element("div", "code-toolbar");
   const langTag = element("span", "code-lang", "Mermaid");
 
   const copy = element("button", "code-tool");
@@ -280,7 +467,7 @@ function renderMermaid(source) {
   zoom.append(iconSvg(["M3 6.2V3H6.2", "M9.8 3H13V6.2", "M13 9.8V13H9.8", "M6.2 13H3V9.8"]));
   const openDiagramLightbox = () => {
     const svg = frame.querySelector(".mermaid-canvas svg");
-    if (svg) openLightbox(svg.cloneNode(true), "Mermaid 图表", true);
+    if (svg) openLightbox(svg.cloneNode(true), "Mermaid 图表", true, svg);
   };
   zoom.addEventListener("click", openDiagramLightbox);
 
@@ -290,19 +477,87 @@ function renderMermaid(source) {
   const pre = element("pre", "mermaid-source");
   pre.append(element("code", "", source));
 
-  toolbar.append(langTag, element("i", "code-tool-sep"), sourceToggle, copy, zoom);
+  const { toolbar } = createCodeToolbar([langTag, element("i", "code-tool-sep"), sourceToggle, copy, zoom]);
   frame.append(toolbar, status, canvas, pre);
   queueMicrotask(() => renderMermaidCanvas(frame, source));
   return frame;
 }
 
-function updateLightboxTransform() {
-  lightboxContent.style.transform = `translate(${lightboxState.x}px, ${lightboxState.y}px) scale(${lightboxState.scale})`;
-  lightboxScale.textContent = `${Math.round(lightboxState.scale * 100)}%`;
+function computeLightboxBaseSize(node, source, isDiagram) {
+  const isSvg = node.tagName.toLowerCase() === "svg";
+  let width = 0;
+  let height = 0;
+  if (isSvg) {
+    const vb = source?.viewBox?.baseVal?.width > 0 ? source.viewBox.baseVal : node.viewBox?.baseVal;
+    if (vb && vb.width > 0 && vb.height > 0) {
+      width = vb.width;
+      height = vb.height;
+    } else if (source) {
+      const rect = source.getBoundingClientRect();
+      if (rect.width > 0 && rect.height > 0) {
+        width = rect.width;
+        height = rect.height;
+        if (!node.getAttribute("viewBox")) node.setAttribute("viewBox", `0 0 ${width} ${height}`);
+      }
+    }
+  } else {
+    width = source?.naturalWidth || node.naturalWidth || 0;
+    height = source?.naturalHeight || node.naturalHeight || 0;
+    if ((!width || !height) && source) {
+      const rect = source.getBoundingClientRect();
+      if (rect.width > 0 && rect.height > 0) {
+        width = rect.width;
+        height = rect.height;
+      }
+    }
+  }
+  if (!width || !height) return { baseWidth: 0, baseHeight: 0 };
+  const stageW = Math.max(240, visibleWidth() * 0.86 - 40);
+  const stageH = Math.max(200, (window.innerHeight - 44) * 0.80 - 40);
+  const fit = Math.min(stageW / width, stageH / height);
+  let ratio = Math.min(1, fit);
+  if (isDiagram) {
+    const minTarget = Math.min(640, stageW);
+    if (width < minTarget) ratio = Math.min(fit, 1.5, minTarget / width);
+  }
+  return { baseWidth: Math.max(1, width * ratio), baseHeight: Math.max(1, height * ratio) };
 }
 
-function openLightbox(node, caption, isDiagram = false) {
-  lightboxState = { scale: 1, x: 0, y: 0 };
+function updateLightboxTransform() {
+  const { scale, x, y, baseWidth, baseHeight, node } = lightboxState;
+  if (node && baseWidth > 0 && baseHeight > 0) {
+    node.style.width = `${Math.max(1, Math.round(baseWidth * scale))}px`;
+    node.style.height = `${Math.max(1, Math.round(baseHeight * scale))}px`;
+  }
+  lightboxContent.style.transform = `translate(calc(-50% + ${Math.round(x)}px), calc(-50% + ${Math.round(y)}px))`;
+  lightboxScale.textContent = `${Math.round(scale * 100)}%`;
+}
+
+function resetLightboxView() {
+  lightboxState.scale = 1;
+  lightboxState.x = 0;
+  lightboxState.y = 0;
+  updateLightboxTransform();
+}
+
+function openLightbox(node, caption, isDiagram = false, source = null) {
+  if (node.tagName.toLowerCase() === "svg") {
+    node.removeAttribute("width");
+    node.removeAttribute("height");
+    node.style.maxWidth = "none";
+    node.style.maxHeight = "none";
+  }
+  const { baseWidth, baseHeight } = computeLightboxBaseSize(node, source, isDiagram);
+  lightboxState = { scale: 1, x: 0, y: 0, baseWidth, baseHeight, node };
+  if (node.tagName.toLowerCase() === "img" && (!baseWidth || !baseHeight)) {
+    node.addEventListener("load", () => {
+      if (lightboxState.node !== node) return;
+      const sized = computeLightboxBaseSize(node, node, isDiagram);
+      lightboxState.baseWidth = sized.baseWidth;
+      lightboxState.baseHeight = sized.baseHeight;
+      updateLightboxTransform();
+    }, { once: true });
+  }
   lightboxCaption.textContent = caption || "";
   lightboxContent.classList.toggle("is-diagram", isDiagram);
   lightboxContent.replaceChildren(node);
@@ -315,7 +570,6 @@ function renderCode(block) {
   if (rawLabel === "mermaid") return renderMermaid(block.value);
 
   const frame = element("div", "code-block");
-  const toolbar = element("div", "code-toolbar");
   const label = (block.lang || "").toLowerCase();
   const language = aliases.get(label) ?? label;
   const langName = languageLabels.get(language) ?? (block.lang ? block.lang : "Plain");
@@ -359,7 +613,7 @@ function renderCode(block) {
       showNotice("无法访问剪贴板");
     }
   });
-  toolbar.append(langTag, element("i", "code-tool-sep"), copy, wrapToggle);
+  const { toolbar, inner: toolbarInner } = createCodeToolbar([langTag, element("i", "code-tool-sep"), copy, wrapToggle]);
   pre.append(code);
   frame.append(toolbar, pre);
 
@@ -383,7 +637,7 @@ function renderCode(block) {
     const toggleFold = () => syncFold(!frame.classList.contains("is-collapsed"));
     foldToggle.addEventListener("click", toggleFold);
     expandBar.addEventListener("click", toggleFold);
-    toolbar.append(foldToggle);
+    toolbarInner.append(foldToggle);
     frame.append(expandBar);
   }
 
@@ -613,6 +867,7 @@ function sanitizeDomNode(domNode) {
   if (tag === "table") {
     const wrapper = element("div", "table-scroll");
     wrapper.append(target);
+    enhanceTable(wrapper, target);
     return wrapper;
   }
   return target;
@@ -703,18 +958,160 @@ function pairHtmlNodes(children) {
   return result;
 }
 
+function safeRefId(prefix, raw) {
+  const encoded = Array.from(String(raw ?? ""), ch => /[a-zA-Z0-9_-]/.test(ch) ? ch : `_${ch.codePointAt(0).toString(16)}_`).join("");
+  return `${prefix}-${encoded}`;
+}
+
+function attachLabels(target, node) {
+  if (!node?.labels?.length || !target || target.nodeType !== Node.ELEMENT_NODE) return target;
+  const labelIds = node.labels.map(k => safeRefId("label", k));
+  target.dataset.refLabels = labelIds.join(" ");
+  if (!target.id && !/^H[1-6]$/.test(target.tagName)) target.id = labelIds[0];
+  return target;
+}
+
+function findTargetElement(rawTarget) {
+  if (!rawTarget) return null;
+  let decoded = rawTarget;
+  try { decoded = decodeURIComponent(rawTarget); } catch {}
+  const byDomId = document.getElementById(decoded) || document.getElementById(rawTarget);
+  if (byDomId && article.contains(byDomId)) return byDomId;
+  for (const el of article.querySelectorAll("[data-ref-labels]")) {
+    const ids = el.dataset.refLabels.split(" ");
+    if (ids.includes(decoded) || ids.includes(rawTarget)) return el;
+  }
+  return [...article.querySelectorAll("h1, h2, h3, h4, h5, h6")].find(node =>
+    node.id === rawTarget || encodeURIComponent(node.id) === rawTarget || node.id === decoded
+  ) ?? null;
+}
+
+function jumpToTarget(targetId) {
+  const el = findTargetElement(targetId);
+  if (!el) return;
+  hideRefPopover(true);
+  el.scrollIntoView({ behavior: "smooth", block: "center" });
+  el.classList.remove("ref-target-flash");
+  void el.offsetWidth;
+  el.classList.add("ref-target-flash");
+  setTimeout(() => el.classList.remove("ref-target-flash"), 1600);
+}
+
+const copyIconPaths = [
+  "M5.8 5.8H12.2A1.3 1.3 0 0 1 13.5 7.1V12.2A1.3 1.3 0 0 1 12.2 13.5H5.8A1.3 1.3 0 0 1 4.5 12.2V7.1A1.3 1.3 0 0 1 5.8 5.8Z",
+  "M10.5 4.5V3.6A1.1 1.1 0 0 0 9.4 2.5H3.6A1.1 1.1 0 0 0 2.5 3.6V9.4A1.1 1.1 0 0 0 3.6 10.5H4.5"
+];
+const copiedIconPaths = ["M3.2 8.5L6.5 11.8L12.8 4.6"];
+const jumpIconPaths = ["M4.5 4.5L11.5 11.5", "M11.5 6.2V11.5H6.2"];
+
+function setPopoverCopyIcon(copied) {
+  refPopoverCopy.classList.toggle("is-copied", copied);
+  refPopoverCopy.replaceChildren(iconSvg(copied ? copiedIconPaths : copyIconPaths), element("span", "", copied ? "已复制" : "复制"));
+}
+setPopoverCopyIcon(false);
+refPopoverJump.replaceChildren(iconSvg(jumpIconPaths), element("span", "", "定位"));
+
+function positionRefPopover(trigger) {
+  const rect = trigger.getBoundingClientRect();
+  const popRect = refPopover.getBoundingClientRect();
+  const margin = 14;
+  const gap = 10;
+  const leftBound = sidebarInset + margin;
+  const outlineVisible = !outlineShell.hidden && !outlineCard.hidden && visibleWidth() > 960;
+  const rightBound = outlineVisible ? Math.min(window.innerWidth - margin, outlineCard.getBoundingClientRect().left - 12) : window.innerWidth - margin;
+
+  let top = rect.top - popRect.height - gap;
+  let placement = "top";
+  if (top < margin) {
+    top = rect.bottom + gap;
+    placement = "bottom";
+  }
+  top = Math.max(margin, Math.min(top, window.innerHeight - popRect.height - margin));
+
+  const triggerCenterX = rect.left + rect.width / 2;
+  let left = triggerCenterX - popRect.width / 2;
+  const maxLeft = Math.max(leftBound, rightBound - popRect.width);
+  left = Math.max(leftBound, Math.min(left, maxLeft));
+
+  const beakX = Math.round(Math.max(18, Math.min(popRect.width - 18, triggerCenterX - left)));
+  refPopover.dataset.placement = placement;
+  refPopover.style.setProperty("--beak-x", `${beakX}px`);
+  refPopover.style.left = `${Math.round(left)}px`;
+  refPopover.style.top = `${Math.round(top)}px`;
+}
+
+function showRefPopover(trigger) {
+  clearTimeout(popoverState.showTimer);
+  clearTimeout(popoverState.hideTimer);
+  const key = trigger?.dataset?.peek;
+  const entry = key ? peekRegistry.get(key) : null;
+  if (!entry) return;
+
+  if (popoverState.trigger && popoverState.trigger !== trigger) {
+    popoverState.trigger.classList.remove("is-active");
+  }
+  popoverState.trigger = trigger;
+  popoverState.entry = entry;
+  trigger.classList.add("is-active");
+
+  refPopover.dataset.kind = entry.kind || "footnote";
+  refPopoverIndex.textContent = entry.index || "";
+  refPopoverIndex.hidden = !entry.index;
+  refPopoverMeta.textContent = entry.meta || "";
+  refPopover.classList.toggle("is-wide", Boolean(entry.wide));
+  refPopoverJump.hidden = !entry.targetId;
+  setPopoverCopyIcon(false);
+  refPopoverBody.replaceChildren(entry.renderBody());
+  refPopoverBody.scrollTop = 0;
+
+  refPopover.hidden = false;
+  refPopover.classList.remove("is-visible");
+  positionRefPopover(trigger);
+  requestAnimationFrame(() => {
+    if (popoverState.trigger === trigger && !refPopover.hidden) {
+      positionRefPopover(trigger);
+      refPopover.classList.add("is-visible");
+    }
+  });
+}
+
+function scheduleRefPopoverShow(trigger) {
+  clearTimeout(popoverState.hideTimer);
+  if (!refPopover.hidden && popoverState.trigger === trigger) return;
+  const delay = refPopover.hidden ? 115 : 0;
+  clearTimeout(popoverState.showTimer);
+  popoverState.showTimer = setTimeout(() => showRefPopover(trigger), delay);
+}
+
+function hideRefPopover(immediate = false) {
+  clearTimeout(popoverState.showTimer);
+  clearTimeout(popoverState.hideTimer);
+  const closeNow = () => {
+    popoverState.trigger?.classList.remove("is-active");
+    refPopover.classList.remove("is-visible");
+    refPopover.hidden = true;
+    popoverState.trigger = null;
+    popoverState.entry = null;
+  };
+  if (immediate) {
+    closeNow();
+    return;
+  }
+  popoverState.hideTimer = setTimeout(closeNow, 190);
+}
+
 function renderNode(node, definitions) {
   const render = child => renderNode(child, definitions);
   const wrap = (tag, children = node.children) => {
     const target = element(tag);
     target.append(...children.map(render));
-    return target;
+    return attachLabels(target, node);
   };
   switch (node.type) {
     case "text": return document.createTextNode(node.value);
     case "paragraph":
       return node.children.length === 1 && node.children[0].type === "bracketMath" ?
-        render({ ...node.children[0], type: "math" }) : wrap("p");
+        render({ ...node.children[0], type: "math", labels: node.labels }) : wrap("p");
     case "heading": return wrap(`h${node.depth}`);
     case "strong": return wrap("strong");
     case "emphasis": return wrap("em");
@@ -722,14 +1119,21 @@ function renderNode(node, definitions) {
     case "break": return element("br");
     case "thematicBreak": return element("hr");
     case "inlineCode": return element("code", "", node.value);
-    case "code": return renderCode(node);
+    case "code": return attachLabels(renderCode(node), node);
     case "inlineMath":
     case "bracketMath":
     case "math": {
       const block = node.type === "math";
       const target = element(block ? "div" : "span", block ? "math-display" : "math-inline");
-      katex.render(node.value, target, { displayMode: block, throwOnError: false, strict: false, trust: false, macros: { ...activeMacros } });
-      return target;
+      if (block && node.eqNumber) {
+        target.classList.add("has-eq-num");
+        const body = element("span", "math-body");
+        katex.render(node.value, body, { displayMode: true, throwOnError: false, strict: false, trust: false, macros: { ...activeMacros } });
+        target.append(body, element("span", "math-eq-num", node.eqNumber));
+      } else {
+        katex.render(node.value, target, { displayMode: block, throwOnError: false, strict: false, trust: false, macros: { ...activeMacros } });
+      }
+      return attachLabels(target, node);
     }
     case "list": {
       const list = wrap(node.ordered ? "ol" : "ul");
@@ -738,6 +1142,10 @@ function renderNode(node, definitions) {
     }
     case "listItem": {
       const item = wrap("li");
+      if (node.bibKey) {
+        item.id = safeRefId("bib", node.bibKey);
+        item.classList.add("bib-item");
+      }
       if (node.checked === null || node.checked === undefined) return item;
       item.className = "task-item";
       const checkbox = element("input");
@@ -746,6 +1154,67 @@ function renderNode(node, definitions) {
       checkbox.disabled = true;
       item.prepend(checkbox);
       return item;
+    }
+    case "footnoteReference": {
+      if (!node._peekKey) return document.createTextNode(`[^${node.label || node.identifier || ""}]`);
+      const sup = element("sup", "ref-sup");
+      const link = element("a", "ref-badge is-footnote", String(node._fnNumber));
+      if (node._fnRefId) link.id = node._fnRefId;
+      link.href = `#${node._fnTargetId}`;
+      link.dataset.peek = node._peekKey;
+      link.dataset.targetId = node._fnTargetId;
+      link.setAttribute("aria-label", `脚注 ${node._fnNumber}`);
+      sup.append(link);
+      return sup;
+    }
+    case "citationReference": {
+      if (!node._peekKey) {
+        const suffix = node.note ? `, ${node.note}` : "";
+        return element("code", "ref-unresolved", `[${node.keys.join(", ")}${suffix}]`);
+      }
+      const link = element("a", "ref-badge is-cite", node._resolvedLabel);
+      link.href = `#${node._targetId}`;
+      link.dataset.peek = node._peekKey;
+      link.dataset.targetId = node._targetId;
+      link.setAttribute("aria-label", `参考文献 ${node._resolvedLabel}`);
+      return link;
+    }
+    case "crossReference": {
+      if (!node._peekKey) {
+        return element("code", "ref-unresolved", node.cmd === "eqref" ? `(${node.key})` : node.key);
+      }
+      const link = element("a", "ref-badge is-xref", node._resolvedLabel);
+      link.href = `#${node._targetId}`;
+      link.dataset.peek = node._peekKey;
+      link.dataset.targetId = node._targetId;
+      link.setAttribute("aria-label", `交叉引用 ${node._resolvedLabel}`);
+      return link;
+    }
+    case "footnoteSection": {
+      const section = element("section", "footnotes-section");
+      section.setAttribute("aria-label", "脚注");
+      section.append(element("div", "footnotes-title", "脚注"));
+      const list = element("ol", "footnotes-list");
+      for (const item of node.items) {
+        const li = element("li", "footnote-item");
+        li.id = item.targetId;
+        const body = element("div", "footnote-body");
+        for (const child of item.def.children) body.append(render(child));
+        if (item.refIds.length > 0) {
+          const back = element("a", "footnote-backref", "↩");
+          back.href = `#${item.refIds[0]}`;
+          back.dataset.fnBack = item.targetId;
+          back.title = "返回正文引用处";
+          back.setAttribute("aria-label", "返回正文引用处");
+          const lastPara = body.lastElementChild?.tagName === "P" ? body.lastElementChild : null;
+          if (lastPara) lastPara.append(" ", back);
+          else body.append(back);
+        }
+        li.append(body);
+        list.append(li);
+      }
+      section.append(list);
+      return section;
     }
     case "blockquote": {
       const first = node.children[0];
@@ -761,7 +1230,7 @@ function renderNode(node, definitions) {
       const rest = text.slice(marker[0].length);
       const children = [...(rest ? [{ type: "text", value: rest }] : []), ...first.children.slice(1)];
       alert.append(heading, ...(children.length ? [wrap("p", children)] : []), ...node.children.slice(1).map(render));
-      return alert;
+      return attachLabels(alert, node);
     }
     case "table": {
       const wrapper = element("div", "table-scroll");
@@ -778,6 +1247,7 @@ function renderNode(node, definitions) {
         }
       }
       wrapper.append(table);
+      enhanceTable(wrapper, table);
       return wrapper;
     }
     case "linkReference":
@@ -836,6 +1306,147 @@ function textSimilarity(a, b) {
   return shared / Math.max(tokensA.size, tokensB.size);
 }
 
+function visualTextUnits(text) {
+  let units = 0;
+  for (const ch of (text || "").trim().replace(/\s+/g, " ")) {
+    units += ch.charCodeAt(0) > 0x2e7f ? 2 : 1;
+  }
+  return units;
+}
+
+function enhanceTable(wrapper, table) {
+  const headerRows = table.tHead ? Array.from(table.tHead.rows) : [];
+  if (headerRows.length !== 1) return;
+  const headerCells = Array.from(headerRows[0].cells);
+  const colCount = headerCells.length;
+  if (colCount < 2) return;
+
+  const allRows = Array.from(table.rows);
+  for (const row of allRows) {
+    if (row.cells.length !== colCount) return;
+    for (const cell of row.cells) {
+      if (cell.colSpan > 1 || cell.rowSpan > 1) return;
+    }
+  }
+
+  for (let col = 0; col < colCount; col++) {
+    const headerUnits = visualTextUnits(headerCells[col].textContent);
+    if (headerUnits > 0 && headerUnits <= 14) headerCells[col].classList.add("th-nowrap");
+    let maxUnits = headerUnits;
+    for (let r = 1; r < allRows.length; r++) {
+      maxUnits = Math.max(maxUnits, visualTextUnits(allRows[r].cells[col].textContent));
+      if (maxUnits > 12) break;
+    }
+    if (maxUnits > 0 && maxUnits <= 12) {
+      for (const row of allRows) row.cells[col].classList.add("col-compact");
+    }
+  }
+
+  const MIN_COL = 52;
+  const MIN_NEIGHBOR = 72;
+
+  const ensureColGroup = widths => {
+    let colgroup = table.querySelector(":scope > colgroup");
+    if (!colgroup || colgroup.children.length !== colCount) {
+      colgroup?.remove();
+      colgroup = document.createElement("colgroup");
+      for (let i = 0; i < colCount; i++) colgroup.append(document.createElement("col"));
+      table.prepend(colgroup);
+    }
+    const cols = Array.from(colgroup.children);
+    const total = widths.reduce((sum, w) => sum + w, 0);
+    const containerWidth = wrapper.clientWidth;
+    table.classList.add("is-resized");
+    if (containerWidth > 0 && total <= containerWidth + 1.5) {
+      table.style.width = "100%";
+      for (let i = 0; i < colCount; i++) cols[i].style.width = `${(widths[i] / total * 100).toFixed(4)}%`;
+    } else {
+      table.style.width = `${Math.round(total)}px`;
+      for (let i = 0; i < colCount; i++) cols[i].style.width = `${Math.round(widths[i])}px`;
+    }
+  };
+
+  const resetColumns = () => {
+    table.querySelector(":scope > colgroup")?.remove();
+    table.style.width = "";
+    table.classList.remove("is-resized");
+  };
+
+  for (let i = 0; i < colCount - 1; i++) {
+    const th = headerCells[i];
+    const handle = element("span", "col-resize-handle");
+    handle.setAttribute("aria-hidden", "true");
+    handle.title = "拖动调整列宽，双击重置";
+
+    handle.addEventListener("dblclick", event => {
+      event.preventDefault();
+      event.stopPropagation();
+      resetColumns();
+    });
+
+    handle.addEventListener("pointerdown", event => {
+      if (event.button !== 0) return;
+      event.preventDefault();
+      event.stopPropagation();
+
+      const startX = event.clientX;
+      const startWidths = headerCells.map(cell => cell.getBoundingClientRect().width);
+      const startTotal = startWidths.reduce((sum, w) => sum + w, 0);
+      const containerWidth = wrapper.clientWidth;
+      let dragging = false;
+
+      handle.setPointerCapture(event.pointerId);
+
+      const onMove = moveEvent => {
+        const dx = moveEvent.clientX - startX;
+        if (!dragging) {
+          if (Math.abs(dx) < 2) return;
+          dragging = true;
+          handle.classList.add("is-dragging");
+          handle.style.setProperty("--resize-guide-h", `${Math.max(0, table.offsetHeight - 2)}px`);
+          document.documentElement.classList.add("is-col-resizing");
+        }
+
+        const leftStart = startWidths[i];
+        const rightStart = startWidths[i + 1];
+        const leftWidth = Math.max(MIN_COL, leftStart + dx);
+        const appliedDx = leftWidth - leftStart;
+        let rightWidth = rightStart;
+
+        if (appliedDx > 0) {
+          const borrowable = Math.max(0, rightStart - Math.min(rightStart, MIN_NEIGHBOR));
+          rightWidth = rightStart - Math.min(appliedDx, borrowable);
+        } else if (appliedDx < 0) {
+          const shrinkable = Math.max(0, startTotal - containerWidth);
+          const shrink = Math.min(-appliedDx, shrinkable);
+          rightWidth = rightStart + (-appliedDx - shrink);
+        }
+
+        const nextWidths = startWidths.slice();
+        nextWidths[i] = leftWidth;
+        nextWidths[i + 1] = rightWidth;
+        ensureColGroup(nextWidths);
+        handle.style.setProperty("--resize-guide-h", `${Math.max(0, table.offsetHeight - 2)}px`);
+      };
+
+      const onEnd = () => {
+        handle.classList.remove("is-dragging");
+        handle.style.removeProperty("--resize-guide-h");
+        document.documentElement.classList.remove("is-col-resizing");
+        handle.removeEventListener("pointermove", onMove);
+        handle.removeEventListener("pointerup", onEnd);
+        handle.removeEventListener("pointercancel", onEnd);
+      };
+
+      handle.addEventListener("pointermove", onMove);
+      handle.addEventListener("pointerup", onEnd);
+      handle.addEventListener("pointercancel", onEnd);
+    });
+
+    th.append(handle);
+  }
+}
+
 function renderDocument(incoming, live, savedProgress) {
   live = live && activeDocument?.path === incoming.path;
   stopAnchorSession();
@@ -845,11 +1456,20 @@ function renderDocument(incoming, live, savedProgress) {
   manuscript.hidden = false;
 
   const isLatex = incoming.format === "latex";
+  if (!live) {
+    stopSidebarAnchor();
+    hideRefPopover(true);
+    lastFootnoteReturn = new Map();
+  }
   let nodes;
+  let bibEntries = new Map();
+  let latexLabels = new Map();
   if (isLatex) {
     const parsed = parseLatexToMdast(incoming.text);
     nodes = parsed.children;
     activeMacros = parsed.macros;
+    bibEntries = parsed.bibEntries ?? new Map();
+    latexLabels = parsed.labels ?? new Map();
   } else {
     nodes = fromMarkdown(incoming.text, parseOptions).children;
     activeMacros = {};
@@ -873,8 +1493,165 @@ function renderDocument(incoming, live, savedProgress) {
     prepareNodes(nodes);
     nodes = pairHtmlNodes(nodes);
   }
+
+  const footnoteDefs = new Map();
+  for (const node of nodes) {
+    if (node.type === "footnoteDefinition" && node.identifier) {
+      const key = String(node.identifier).toLowerCase();
+      if (!footnoteDefs.has(key)) footnoteDefs.set(key, node);
+    }
+  }
+  const orderedFootnotes = [];
+  const fnMetaByKey = new Map();
+  const nextPeekRegistry = new Map();
+
+  const registerFootnote = idKey => {
+    if (fnMetaByKey.has(idKey)) return fnMetaByKey.get(idKey);
+    const def = footnoteDefs.get(idKey);
+    if (!def) return null;
+    const num = orderedFootnotes.length + 1;
+    const targetId = safeRefId("fn", idKey);
+    const meta = { key: idKey, num, def, targetId, refIds: [] };
+    fnMetaByKey.set(idKey, meta);
+    orderedFootnotes.push(meta);
+    return meta;
+  };
+
+  function resolveReferences(tree) {
+    for (const node of tree) {
+      if (node.type === "footnoteDefinition") continue;
+      if (node.type === "footnoteReference" && node.identifier) {
+        const idKey = String(node.identifier).toLowerCase();
+        const meta = registerFootnote(idKey);
+        if (meta) {
+          const refId = safeRefId("fnref", `${idKey}-${meta.refIds.length + 1}`);
+          meta.refIds.push(refId);
+          node._fnNumber = meta.num;
+          node._fnRefId = refId;
+          node._fnTargetId = meta.targetId;
+          node._peekKey = `fn:${idKey}`;
+        }
+      } else if (node.type === "citationReference" && node.keys?.length) {
+        const matched = node.keys.map(k => bibEntries.get(k)).filter(Boolean);
+        if (matched.length) {
+          const labels = matched.map(entry => entry.label).join(", ");
+          const suffix = node.note ? `, ${node.note}` : "";
+          const peekKey = `cite:${node.keys.join(",")}${node.note ? `|${node.note}` : ""}`;
+          node._resolvedLabel = `[${labels}${suffix}]`;
+          node._peekKey = peekKey;
+          node._targetId = safeRefId("bib", matched[0].key);
+          if (!nextPeekRegistry.has(peekKey)) {
+            const single = matched.length === 1;
+            nextPeekRegistry.set(peekKey, {
+              kind: "cite",
+              index: single ? `[${matched[0].label}]` : "",
+              meta: single ? (node.note ? `参考文献 (${node.note})` : "参考文献") : `参考文献 ${matched.length} 篇`,
+              targetId: node._targetId,
+              wide: false,
+              renderBody: () => {
+                const frag = document.createDocumentFragment();
+                if (single) {
+                  const p = element("p");
+                  p.append(...matched[0].children.map(c => renderNode(c, definitions)));
+                  frag.append(p);
+                } else {
+                  for (const entry of matched) {
+                    const row = element("div", "ref-popover-entry");
+                    const p = element("p");
+                    p.append(element("span", "ref-entry-tag", `[${entry.label}]`), " ", ...entry.children.map(c => renderNode(c, definitions)));
+                    row.append(p);
+                    frag.append(row);
+                  }
+                }
+                if (!single && node.note) frag.append(element("div", "ref-popover-note", node.note));
+                return frag;
+              },
+              getCopyText: () => matched.map(entry => `[${entry.label}] ${extractBlockText({ children: entry.children }).trim()}`).join("\n")
+            });
+          }
+        }
+      } else if (node.type === "crossReference" && node.key) {
+        const info = latexLabels.get(node.key);
+        if (info) {
+          const peekKey = `xref:${node.key}`;
+          const targetId = safeRefId("label", node.key);
+          node._resolvedLabel = node.cmd === "autoref" && info.autoBadge
+            ? info.autoBadge
+            : node.cmd === "eqref" && info.kind !== "equation" ? `(${info.badge})` : info.badge;
+          node._peekKey = peekKey;
+          node._targetId = targetId;
+          if (!nextPeekRegistry.has(peekKey)) {
+            const metaText = info.kind === "equation" ? `公式 ${info.badge}`
+              : info.kind === "theorem" ? "定理"
+              : info.kind === "heading" ? "章节"
+              : info.kind === "table" ? "表格"
+              : info.kind === "figure" ? "图表" : "引用";
+            nextPeekRegistry.set(peekKey, {
+              kind: "xref",
+              index: "",
+              meta: metaText,
+              targetId,
+              wide: info.kind === "equation" || info.kind === "theorem",
+              renderBody: () => {
+                const frag = document.createDocumentFragment();
+                if (info.kind === "equation") {
+                  const mathBox = element("div", "math-display");
+                  katex.render(info.node.value, mathBox, { displayMode: true, throwOnError: false, strict: false, trust: false, macros: { ...activeMacros } });
+                  frag.append(mathBox);
+                } else if (info.kind === "heading") {
+                  const titleEl = element("div", "ref-popover-heading", info.badge);
+                  frag.append(titleEl);
+                  const domHeading = findTargetElement(targetId);
+                  const nextSibling = domHeading?.nextElementSibling;
+                  if (nextSibling && !/^H[1-6]$/.test(nextSibling.tagName)) {
+                    const snippet = nextSibling.textContent.trim();
+                    if (snippet) frag.append(element("p", "ref-popover-snippet", snippet.length > 220 ? `${snippet.slice(0, 220)}…` : snippet));
+                  }
+                } else {
+                  const rendered = renderNode({ ...info.node, labels: undefined }, definitions);
+                  frag.append(rendered);
+                }
+                return frag;
+              },
+              getCopyText: () => info.kind === "equation" ? info.node.value : extractBlockText(info.node).trim()
+            });
+          }
+        }
+      }
+      if (Array.isArray(node.children)) resolveReferences(node.children);
+    }
+  }
+  resolveReferences(nodes);
+  for (const idKey of footnoteDefs.keys()) registerFootnote(idKey);
+  for (const meta of orderedFootnotes) {
+    const rawName = meta.def.label && meta.def.label !== String(meta.num) ? meta.def.label : "";
+    nextPeekRegistry.set(`fn:${meta.key}`, {
+      kind: "footnote",
+      index: String(meta.num),
+      meta: rawName ? `脚注 ${rawName}` : "脚注",
+      targetId: meta.targetId,
+      wide: false,
+      renderBody: () => {
+        const frag = document.createDocumentFragment();
+        for (const child of meta.def.children) frag.append(renderNode(child, definitions));
+        return frag;
+      },
+      getCopyText: () => extractBlockText(meta.def).trim()
+    });
+  }
+  peekRegistry = nextPeekRegistry;
+  if (!refPopover.hidden && popoverState.trigger) {
+    const activeKey = popoverState.trigger.dataset.peek;
+    if (!activeKey || !peekRegistry.has(activeKey) || !popoverState.trigger.isConnected) hideRefPopover(true);
+    else showRefPopover(popoverState.trigger);
+  }
+
+  const flowNodes = nodes.filter(node => node.type !== "definition" && node.type !== "footnoteDefinition");
+  if (orderedFootnotes.length > 0) {
+    flowNodes.push({ type: "footnoteSection", items: orderedFootnotes });
+  }
   const macroSignature = isLatex ? JSON.stringify(activeMacros) : "";
-  const next = nodes.filter(node => node.type !== "definition").map(node => ({
+  const next = flowNodes.map(node => ({
     node,
     line: node.position?.start?.line,
     signature: macroSignature + JSON.stringify(node, (key, value) => {
@@ -1053,6 +1830,7 @@ function refreshActiveHeading() {
 }
 
 manuscript.addEventListener("scroll", () => {
+  if (!refPopover.hidden) hideRefPopover(true);
   if (handledScrollEpoch !== scrollEpoch) {
     handledScrollEpoch = scrollEpoch;
   } else if (anchorSession) {
@@ -1159,11 +1937,23 @@ function syncFontSelect(select, value) {
   select.value = target;
 }
 
-function applySettings(settings, dark) {
+function applySettings(settings, dark, accent, inset) {
   reading = { contentWidth: 820, outlineOpen: true, autoPromoteRecent: false, rememberProgress: false, bodyFont: "", codeFont: "", ...settings };
   const root = document.documentElement;
   const themeChanged = root.dataset.theme !== (dark ? "dark" : "light");
   root.dataset.theme = dark ? "dark" : "light";
+  if (typeof inset === "number" && inset !== sidebarInset) {
+    sidebarInset = Math.max(0, inset);
+    root.classList.add("is-sidebar-instant");
+    root.style.setProperty("--sidebar-inset", `${sidebarInset}px`);
+    root.getBoundingClientRect();
+    root.classList.remove("is-sidebar-instant");
+  }
+  if (accent) activeAccent = accent;
+  const palette = dark ? activeAccent?.dark : activeAccent?.light;
+  if (palette?.text) root.style.setProperty("--ui-accent-text", palette.text);
+  if (palette?.fill) root.style.setProperty("--ui-accent", palette.fill);
+  if (palette?.onFill) root.style.setProperty("--ui-on-accent", palette.onFill);
   root.dataset.font = reading.font;
   const fullWidth = reading.contentWidth === 0;
   root.dataset.fullwidth = String(fullWidth);
@@ -1205,7 +1995,80 @@ function syncOutlineLayout() {
   const open = Boolean(reading.outlineOpen);
   outlineCard.hidden = !open;
   outlinePill.hidden = open;
-  manuscript.style.setProperty("--outline-clearance", open && window.innerWidth > 960 ? "256px" : "0px");
+  manuscript.style.setProperty("--outline-clearance", open && visibleWidth() > 960 ? "256px" : "0px");
+}
+
+function captureSidebarAnchor() {
+  if (manuscript.hidden || !article.children.length || manuscript.scrollTop <= 2) return null;
+  const manuscriptTop = manuscript.getBoundingClientRect().top;
+  const threshold = manuscriptTop + 28;
+  let target = article.firstElementChild;
+  for (const child of article.children) {
+    if (child.getBoundingClientRect().bottom >= threshold) {
+      target = child;
+      break;
+    }
+  }
+  return target ? { element: target, offset: target.getBoundingClientRect().top - manuscriptTop } : null;
+}
+
+function restoreSidebarAnchor(anchor) {
+  if (!anchor?.element?.isConnected || manuscript.hidden) return;
+  const delta = (anchor.element.getBoundingClientRect().top - manuscript.getBoundingClientRect().top) - anchor.offset;
+  if (Math.abs(delta) > 0.5) setManuscriptScrollTop(Math.max(0, manuscript.scrollTop + delta));
+  refreshActiveHeading();
+}
+
+function stopSidebarAnchor() {
+  if (sidebarAnchorFrame) {
+    cancelAnimationFrame(sidebarAnchorFrame);
+    sidebarAnchorFrame = 0;
+  }
+}
+
+function trackSidebarAnchor(anchor) {
+  stopSidebarAnchor();
+  if (!anchor) return;
+  const start = performance.now();
+  let expectedScrollTop = manuscript.scrollTop;
+  const tick = now => {
+    if (!anchor.element.isConnected || manuscript.hidden || Math.abs(manuscript.scrollTop - expectedScrollTop) > 2) {
+      sidebarAnchorFrame = 0;
+      return;
+    }
+    restoreSidebarAnchor(anchor);
+    expectedScrollTop = manuscript.scrollTop;
+    if (now - start < 240) {
+      sidebarAnchorFrame = requestAnimationFrame(tick);
+    } else {
+      sidebarAnchorFrame = 0;
+    }
+  };
+  sidebarAnchorFrame = requestAnimationFrame(tick);
+}
+
+function applySidebarInset(inset, instant) {
+  hideRefPopover(true);
+  stopSidebarAnchor();
+  const nextInset = Math.max(0, Number(inset) || 0);
+  if (nextInset === sidebarInset) return;
+
+  const anchor = !manuscript.hidden ? captureSidebarAnchor() : null;
+  sidebarInset = nextInset;
+  const root = document.documentElement;
+  if (instant || reduceMotionQuery.matches) {
+    root.classList.add("is-sidebar-instant");
+    root.style.setProperty("--sidebar-inset", `${sidebarInset}px`);
+    syncOutlineLayout();
+    manuscript.getBoundingClientRect();
+    root.classList.remove("is-sidebar-instant");
+    restoreSidebarAnchor(anchor);
+    return;
+  }
+
+  root.style.setProperty("--sidebar-inset", `${sidebarInset}px`);
+  syncOutlineLayout();
+  trackSidebarAnchor(anchor);
 }
 
 function showWidthToast(label) {
@@ -1254,7 +2117,7 @@ document.addEventListener("click", event => {
     const clone = element("img");
     clone.src = image.src;
     clone.alt = image.alt || "";
-    openLightbox(clone, image.alt || image.title || "图片预览", false);
+    openLightbox(clone, image.alt || image.title || "图片预览", false, image);
     return;
   }
   const button = event.target.closest("button");
@@ -1277,18 +2140,79 @@ document.addEventListener("click", event => {
   const target = anchor.getAttribute("href");
   if (!target) return;
   event.preventDefault();
+  if (anchor.dataset.peek && anchor.dataset.targetId) {
+    if (anchor.id && anchor.classList.contains("is-footnote")) {
+      lastFootnoteReturn.set(anchor.dataset.targetId, anchor.id);
+    }
+    jumpToTarget(anchor.dataset.targetId);
+    return;
+  }
+  if (anchor.dataset.fnBack) {
+    const returnId = lastFootnoteReturn.get(anchor.dataset.fnBack) || target.slice(1);
+    jumpToTarget(returnId);
+    return;
+  }
   if (target.startsWith("#")) {
-    const heading = [...article.querySelectorAll("h1, h2, h3, h4, h5, h6")].find(node =>
-      node.id === target.slice(1) || encodeURIComponent(node.id) === target.slice(1));
-    heading?.scrollIntoView({ block: "start" });
-    if (window.innerWidth <= 920) setOutlineOpen(false);
+    const dest = findTargetElement(target.slice(1));
+    if (dest) {
+      hideRefPopover(true);
+      dest.scrollIntoView({ block: "start" });
+      if (visibleWidth() <= 920) setOutlineOpen(false);
+    }
     return;
   }
   send("externalLink", { url: anchor.href });
 });
 
+article.addEventListener("pointerover", event => {
+  const badge = event.target.closest(".ref-badge[data-peek]");
+  if (badge && article.contains(badge)) scheduleRefPopoverShow(badge);
+});
+article.addEventListener("pointerout", event => {
+  const badge = event.target.closest(".ref-badge[data-peek]");
+  if (!badge) return;
+  const nextTarget = event.relatedTarget;
+  if (nextTarget && (badge.contains(nextTarget) || refPopover.contains(nextTarget))) return;
+  hideRefPopover();
+});
+article.addEventListener("focusin", event => {
+  const badge = event.target.closest(".ref-badge[data-peek]");
+  if (badge) showRefPopover(badge);
+});
+article.addEventListener("focusout", event => {
+  const badge = event.target.closest(".ref-badge[data-peek]");
+  if (!badge) return;
+  if (event.relatedTarget && refPopover.contains(event.relatedTarget)) return;
+  hideRefPopover();
+});
+refPopover.addEventListener("pointerenter", () => clearTimeout(popoverState.hideTimer));
+refPopover.addEventListener("pointerleave", event => {
+  if (event.relatedTarget && popoverState.trigger?.contains(event.relatedTarget)) return;
+  hideRefPopover();
+});
+refPopoverJump.addEventListener("click", () => {
+  const targetId = popoverState.entry?.targetId;
+  if (!targetId) return;
+  if (popoverState.trigger?.id && popoverState.trigger.classList.contains("is-footnote")) {
+    lastFootnoteReturn.set(targetId, popoverState.trigger.id);
+  }
+  jumpToTarget(targetId);
+});
+refPopoverCopy.addEventListener("click", async () => {
+  const text = popoverState.entry?.getCopyText?.();
+  if (!text) return;
+  try {
+    await navigator.clipboard.writeText(text);
+    setPopoverCopyIcon(true);
+    setTimeout(() => setPopoverCopyIcon(false), 1400);
+  } catch {
+    showNotice("无法访问剪贴板");
+  }
+});
+
 document.addEventListener("keydown", event => {
   if (event.key === "Escape") {
+    hideRefPopover(true);
     if (lightbox.open) lightbox.close();
     for (const panel of Object.values(panels)) panel.close();
   }
@@ -1328,15 +2252,18 @@ byId("remember-progress-switch").addEventListener("click", () => {
   if (reading.rememberProgress) saveReadingProgress();
 });
 const zoomLightbox = delta => {
-  lightboxState.scale = Math.min(5, Math.max(0.25, Number((lightboxState.scale + delta).toFixed(2))));
+  const prevScale = lightboxState.scale;
+  const nextScale = Math.min(5, Math.max(0.25, Number((prevScale + delta).toFixed(2))));
+  if (nextScale === prevScale) return;
+  const factor = nextScale / prevScale;
+  lightboxState.scale = nextScale;
+  lightboxState.x *= factor;
+  lightboxState.y *= factor;
   updateLightboxTransform();
 };
 byId("lightbox-zoom-in").addEventListener("click", () => zoomLightbox(0.25));
 byId("lightbox-zoom-out").addEventListener("click", () => zoomLightbox(-0.25));
-byId("lightbox-reset").addEventListener("click", () => {
-  lightboxState = { scale: 1, x: 0, y: 0 };
-  updateLightboxTransform();
-});
+byId("lightbox-reset").addEventListener("click", resetLightboxView);
 lightboxStage.addEventListener("wheel", event => {
   event.preventDefault();
   zoomLightbox(event.deltaY < 0 ? 0.15 : -0.15);
@@ -1366,24 +2293,25 @@ lightboxStage.addEventListener("pointerdown", event => {
   lightboxStage.addEventListener("pointerup", onEnd);
   lightboxStage.addEventListener("pointercancel", onEnd);
 });
-lightboxStage.addEventListener("dblclick", () => {
-  lightboxState = { scale: 1, x: 0, y: 0 };
-  updateLightboxTransform();
-});
+lightboxStage.addEventListener("dblclick", resetLightboxView);
 
 window.addEventListener("pagehide", saveReadingProgress);
-window.addEventListener("resize", syncOutlineLayout);
+window.addEventListener("resize", () => {
+  syncOutlineLayout();
+  if (!refPopover.hidden) hideRefPopover(true);
+});
 
 for (const rail of document.querySelectorAll(".resize-rail")) {
   const direction = Number(rail.dataset.resize);
   rail.addEventListener("pointerdown", event => {
     if (event.button !== 0) return;
     event.preventDefault();
+    stopSidebarAnchor();
     rail.setPointerCapture(event.pointerId);
     document.body.classList.add("is-resizing");
     const startX = event.clientX;
     const startWidth = page.getBoundingClientRect().width;
-    const maxAvailable = Math.max(620, manuscript.clientWidth - 16);
+    const maxAvailable = Math.max(620, manuscript.clientWidth - sidebarInset - 16);
     const onMove = moveEvent => {
       const nextWidth = Math.round(Math.min(maxAvailable, Math.max(620, startWidth + (moveEvent.clientX - startX) * direction * 2)));
       reading = { ...reading, contentWidth: nextWidth };
@@ -1426,17 +2354,22 @@ bridge.addEventListener("message", event => {
   const message = event.data;
   switch (message.type) {
     case "fonts": populateFonts(message.fonts); break;
-    case "settings": applySettings(message.reading, message.dark); break;
+    case "settings": applySettings(message.reading, message.dark, message.accent, message.sidebarInset); break;
     case "panel": showPanel(message.panel); break;
     case "error": showNotice(message.message); break;
     case "document": renderDocument(message.document, message.live, message.progress); break;
     case "refreshMedia": refreshMedia(message.tick, message.paths); break;
+    case "sidebar": applySidebarInset(message.inset, message.instant); break;
     case "home":
+      stopSidebarAnchor();
+      hideRefPopover(true);
       stopAnchorSession();
       saveReadingProgress();
       activeDocument = undefined;
       blocks = [];
       headings = [];
+      peekRegistry = new Map();
+      lastFootnoteReturn = new Map();
       article.replaceChildren();
       manuscript.hidden = true;
       outlineShell.hidden = true;
