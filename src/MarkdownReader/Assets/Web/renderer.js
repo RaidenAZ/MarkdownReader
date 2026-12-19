@@ -867,6 +867,7 @@ function sanitizeDomNode(domNode) {
   if (tag === "table") {
     const wrapper = element("div", "table-scroll");
     wrapper.append(target);
+    enhanceTable(wrapper, target);
     return wrapper;
   }
   return target;
@@ -1246,6 +1247,7 @@ function renderNode(node, definitions) {
         }
       }
       wrapper.append(table);
+      enhanceTable(wrapper, table);
       return wrapper;
     }
     case "linkReference":
@@ -1302,6 +1304,147 @@ function textSimilarity(a, b) {
   let shared = 0;
   for (const token of tokensA) if (tokensB.has(token)) shared++;
   return shared / Math.max(tokensA.size, tokensB.size);
+}
+
+function visualTextUnits(text) {
+  let units = 0;
+  for (const ch of (text || "").trim().replace(/\s+/g, " ")) {
+    units += ch.charCodeAt(0) > 0x2e7f ? 2 : 1;
+  }
+  return units;
+}
+
+function enhanceTable(wrapper, table) {
+  const headerRows = table.tHead ? Array.from(table.tHead.rows) : [];
+  if (headerRows.length !== 1) return;
+  const headerCells = Array.from(headerRows[0].cells);
+  const colCount = headerCells.length;
+  if (colCount < 2) return;
+
+  const allRows = Array.from(table.rows);
+  for (const row of allRows) {
+    if (row.cells.length !== colCount) return;
+    for (const cell of row.cells) {
+      if (cell.colSpan > 1 || cell.rowSpan > 1) return;
+    }
+  }
+
+  for (let col = 0; col < colCount; col++) {
+    const headerUnits = visualTextUnits(headerCells[col].textContent);
+    if (headerUnits > 0 && headerUnits <= 14) headerCells[col].classList.add("th-nowrap");
+    let maxUnits = headerUnits;
+    for (let r = 1; r < allRows.length; r++) {
+      maxUnits = Math.max(maxUnits, visualTextUnits(allRows[r].cells[col].textContent));
+      if (maxUnits > 12) break;
+    }
+    if (maxUnits > 0 && maxUnits <= 12) {
+      for (const row of allRows) row.cells[col].classList.add("col-compact");
+    }
+  }
+
+  const MIN_COL = 52;
+  const MIN_NEIGHBOR = 72;
+
+  const ensureColGroup = widths => {
+    let colgroup = table.querySelector(":scope > colgroup");
+    if (!colgroup || colgroup.children.length !== colCount) {
+      colgroup?.remove();
+      colgroup = document.createElement("colgroup");
+      for (let i = 0; i < colCount; i++) colgroup.append(document.createElement("col"));
+      table.prepend(colgroup);
+    }
+    const cols = Array.from(colgroup.children);
+    const total = widths.reduce((sum, w) => sum + w, 0);
+    const containerWidth = wrapper.clientWidth;
+    table.classList.add("is-resized");
+    if (containerWidth > 0 && total <= containerWidth + 1.5) {
+      table.style.width = "100%";
+      for (let i = 0; i < colCount; i++) cols[i].style.width = `${(widths[i] / total * 100).toFixed(4)}%`;
+    } else {
+      table.style.width = `${Math.round(total)}px`;
+      for (let i = 0; i < colCount; i++) cols[i].style.width = `${Math.round(widths[i])}px`;
+    }
+  };
+
+  const resetColumns = () => {
+    table.querySelector(":scope > colgroup")?.remove();
+    table.style.width = "";
+    table.classList.remove("is-resized");
+  };
+
+  for (let i = 0; i < colCount - 1; i++) {
+    const th = headerCells[i];
+    const handle = element("span", "col-resize-handle");
+    handle.setAttribute("aria-hidden", "true");
+    handle.title = "拖动调整列宽，双击重置";
+
+    handle.addEventListener("dblclick", event => {
+      event.preventDefault();
+      event.stopPropagation();
+      resetColumns();
+    });
+
+    handle.addEventListener("pointerdown", event => {
+      if (event.button !== 0) return;
+      event.preventDefault();
+      event.stopPropagation();
+
+      const startX = event.clientX;
+      const startWidths = headerCells.map(cell => cell.getBoundingClientRect().width);
+      const startTotal = startWidths.reduce((sum, w) => sum + w, 0);
+      const containerWidth = wrapper.clientWidth;
+      let dragging = false;
+
+      handle.setPointerCapture(event.pointerId);
+
+      const onMove = moveEvent => {
+        const dx = moveEvent.clientX - startX;
+        if (!dragging) {
+          if (Math.abs(dx) < 2) return;
+          dragging = true;
+          handle.classList.add("is-dragging");
+          handle.style.setProperty("--resize-guide-h", `${Math.max(0, table.offsetHeight - 2)}px`);
+          document.documentElement.classList.add("is-col-resizing");
+        }
+
+        const leftStart = startWidths[i];
+        const rightStart = startWidths[i + 1];
+        const leftWidth = Math.max(MIN_COL, leftStart + dx);
+        const appliedDx = leftWidth - leftStart;
+        let rightWidth = rightStart;
+
+        if (appliedDx > 0) {
+          const borrowable = Math.max(0, rightStart - Math.min(rightStart, MIN_NEIGHBOR));
+          rightWidth = rightStart - Math.min(appliedDx, borrowable);
+        } else if (appliedDx < 0) {
+          const shrinkable = Math.max(0, startTotal - containerWidth);
+          const shrink = Math.min(-appliedDx, shrinkable);
+          rightWidth = rightStart + (-appliedDx - shrink);
+        }
+
+        const nextWidths = startWidths.slice();
+        nextWidths[i] = leftWidth;
+        nextWidths[i + 1] = rightWidth;
+        ensureColGroup(nextWidths);
+        handle.style.setProperty("--resize-guide-h", `${Math.max(0, table.offsetHeight - 2)}px`);
+      };
+
+      const onEnd = () => {
+        handle.classList.remove("is-dragging");
+        handle.style.removeProperty("--resize-guide-h");
+        document.documentElement.classList.remove("is-col-resizing");
+        handle.removeEventListener("pointermove", onMove);
+        handle.removeEventListener("pointerup", onEnd);
+        handle.removeEventListener("pointercancel", onEnd);
+      };
+
+      handle.addEventListener("pointermove", onMove);
+      handle.addEventListener("pointerup", onEnd);
+      handle.addEventListener("pointercancel", onEnd);
+    });
+
+    th.append(handle);
+  }
 }
 
 function renderDocument(incoming, live, savedProgress) {
