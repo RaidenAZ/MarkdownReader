@@ -62,7 +62,7 @@ let scrollFrame;
 let mermaidLoader;
 let mermaidTheme;
 let mermaidCounter = 0;
-let lightboxState = { scale: 1, x: 0, y: 0 };
+let lightboxState = { scale: 1, x: 0, y: 0, baseWidth: 0, baseHeight: 0, node: null };
 let anchorSession;
 let mediaTick = "";
 let scrollEpoch = 0;
@@ -468,7 +468,7 @@ function renderMermaid(source) {
   zoom.append(iconSvg(["M3 6.2V3H6.2", "M9.8 3H13V6.2", "M13 9.8V13H9.8", "M6.2 13H3V9.8"]));
   const openDiagramLightbox = () => {
     const svg = frame.querySelector(".mermaid-canvas svg");
-    if (svg) openLightbox(svg.cloneNode(true), "Mermaid 图表", true);
+    if (svg) openLightbox(svg.cloneNode(true), "Mermaid 图表", true, svg);
   };
   zoom.addEventListener("click", openDiagramLightbox);
 
@@ -484,13 +484,81 @@ function renderMermaid(source) {
   return frame;
 }
 
-function updateLightboxTransform() {
-  lightboxContent.style.transform = `translate(${lightboxState.x}px, ${lightboxState.y}px) scale(${lightboxState.scale})`;
-  lightboxScale.textContent = `${Math.round(lightboxState.scale * 100)}%`;
+function computeLightboxBaseSize(node, source, isDiagram) {
+  const isSvg = node.tagName.toLowerCase() === "svg";
+  let width = 0;
+  let height = 0;
+  if (isSvg) {
+    const vb = source?.viewBox?.baseVal?.width > 0 ? source.viewBox.baseVal : node.viewBox?.baseVal;
+    if (vb && vb.width > 0 && vb.height > 0) {
+      width = vb.width;
+      height = vb.height;
+    } else if (source) {
+      const rect = source.getBoundingClientRect();
+      if (rect.width > 0 && rect.height > 0) {
+        width = rect.width;
+        height = rect.height;
+        if (!node.getAttribute("viewBox")) node.setAttribute("viewBox", `0 0 ${width} ${height}`);
+      }
+    }
+  } else {
+    width = source?.naturalWidth || node.naturalWidth || 0;
+    height = source?.naturalHeight || node.naturalHeight || 0;
+    if ((!width || !height) && source) {
+      const rect = source.getBoundingClientRect();
+      if (rect.width > 0 && rect.height > 0) {
+        width = rect.width;
+        height = rect.height;
+      }
+    }
+  }
+  if (!width || !height) return { baseWidth: 0, baseHeight: 0 };
+  const stageW = Math.max(240, visibleWidth() * 0.86 - 40);
+  const stageH = Math.max(200, (window.innerHeight - 44) * 0.80 - 40);
+  const fit = Math.min(stageW / width, stageH / height);
+  let ratio = Math.min(1, fit);
+  if (isDiagram) {
+    const minTarget = Math.min(640, stageW);
+    if (width < minTarget) ratio = Math.min(fit, 1.5, minTarget / width);
+  }
+  return { baseWidth: Math.max(1, width * ratio), baseHeight: Math.max(1, height * ratio) };
 }
 
-function openLightbox(node, caption, isDiagram = false) {
-  lightboxState = { scale: 1, x: 0, y: 0 };
+function updateLightboxTransform() {
+  const { scale, x, y, baseWidth, baseHeight, node } = lightboxState;
+  if (node && baseWidth > 0 && baseHeight > 0) {
+    node.style.width = `${Math.max(1, Math.round(baseWidth * scale))}px`;
+    node.style.height = `${Math.max(1, Math.round(baseHeight * scale))}px`;
+  }
+  lightboxContent.style.transform = `translate(calc(-50% + ${Math.round(x)}px), calc(-50% + ${Math.round(y)}px))`;
+  lightboxScale.textContent = `${Math.round(scale * 100)}%`;
+}
+
+function resetLightboxView() {
+  lightboxState.scale = 1;
+  lightboxState.x = 0;
+  lightboxState.y = 0;
+  updateLightboxTransform();
+}
+
+function openLightbox(node, caption, isDiagram = false, source = null) {
+  if (node.tagName.toLowerCase() === "svg") {
+    node.removeAttribute("width");
+    node.removeAttribute("height");
+    node.style.maxWidth = "none";
+    node.style.maxHeight = "none";
+  }
+  const { baseWidth, baseHeight } = computeLightboxBaseSize(node, source, isDiagram);
+  lightboxState = { scale: 1, x: 0, y: 0, baseWidth, baseHeight, node };
+  if (node.tagName.toLowerCase() === "img" && (!baseWidth || !baseHeight)) {
+    node.addEventListener("load", () => {
+      if (lightboxState.node !== node) return;
+      const sized = computeLightboxBaseSize(node, node, isDiagram);
+      lightboxState.baseWidth = sized.baseWidth;
+      lightboxState.baseHeight = sized.baseHeight;
+      updateLightboxTransform();
+    }, { once: true });
+  }
   lightboxCaption.textContent = caption || "";
   lightboxContent.classList.toggle("is-diagram", isDiagram);
   lightboxContent.replaceChildren(node);
@@ -1893,7 +1961,7 @@ document.addEventListener("click", event => {
     const clone = element("img");
     clone.src = image.src;
     clone.alt = image.alt || "";
-    openLightbox(clone, image.alt || image.title || "图片预览", false);
+    openLightbox(clone, image.alt || image.title || "图片预览", false, image);
     return;
   }
   const button = event.target.closest("button");
@@ -2028,15 +2096,18 @@ byId("remember-progress-switch").addEventListener("click", () => {
   if (reading.rememberProgress) saveReadingProgress();
 });
 const zoomLightbox = delta => {
-  lightboxState.scale = Math.min(5, Math.max(0.25, Number((lightboxState.scale + delta).toFixed(2))));
+  const prevScale = lightboxState.scale;
+  const nextScale = Math.min(5, Math.max(0.25, Number((prevScale + delta).toFixed(2))));
+  if (nextScale === prevScale) return;
+  const factor = nextScale / prevScale;
+  lightboxState.scale = nextScale;
+  lightboxState.x *= factor;
+  lightboxState.y *= factor;
   updateLightboxTransform();
 };
 byId("lightbox-zoom-in").addEventListener("click", () => zoomLightbox(0.25));
 byId("lightbox-zoom-out").addEventListener("click", () => zoomLightbox(-0.25));
-byId("lightbox-reset").addEventListener("click", () => {
-  lightboxState = { scale: 1, x: 0, y: 0 };
-  updateLightboxTransform();
-});
+byId("lightbox-reset").addEventListener("click", resetLightboxView);
 lightboxStage.addEventListener("wheel", event => {
   event.preventDefault();
   zoomLightbox(event.deltaY < 0 ? 0.15 : -0.15);
@@ -2066,10 +2137,7 @@ lightboxStage.addEventListener("pointerdown", event => {
   lightboxStage.addEventListener("pointerup", onEnd);
   lightboxStage.addEventListener("pointercancel", onEnd);
 });
-lightboxStage.addEventListener("dblclick", () => {
-  lightboxState = { scale: 1, x: 0, y: 0 };
-  updateLightboxTransform();
-});
+lightboxStage.addEventListener("dblclick", resetLightboxView);
 
 window.addEventListener("pagehide", saveReadingProgress);
 window.addEventListener("resize", () => {

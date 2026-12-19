@@ -1190,15 +1190,15 @@ dialog#lightbox::backdrop { background: transparent; }
   flex: 1 1 auto;
   position: relative;
   overflow: hidden;
-  display: grid;
-  place-items: center;
   cursor: grab;
   user-select: none;
 }
 #lightbox-stage.is-panning { cursor: grabbing; }
 #lightbox-content {
-  transform-origin: center center;
-  will-change: transform;
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
   padding: 20px;
   border-radius: 10px;
 }
@@ -1209,13 +1209,10 @@ dialog#lightbox::backdrop { background: transparent; }
 #lightbox-content img,
 #lightbox-content svg {
   display: block;
-  max-width: calc((100vw - var(--sidebar-inset, 0px)) * 0.86);
-  max-height: 78vh;
-  width: auto;
-  height: auto;
+  max-width: none;
+  max-height: none;
   pointer-events: none;
 }
-#lightbox-content svg { min-width: min(640px, calc((100vw - var(--sidebar-inset, 0px)) * 0.78)); }
 
 @media (prefers-reduced-motion: reduce) {
   .live-change::before { animation: none; opacity: .7; }
