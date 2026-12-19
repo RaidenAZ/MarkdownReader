@@ -130,7 +130,9 @@ button.icon {
 }
 button.icon.small { flex-basis: 24px; width: 24px; min-height: 24px; border-radius: 6px; }
 button.icon:hover { background: var(--hover); color: var(--ink); }
-a { color: var(--accent); text-decoration-thickness: 1px; text-underline-offset: .24em; }
+@layer folio-prose {
+  a { color: var(--accent); text-decoration-thickness: 1px; text-underline-offset: .24em; }
+}
 
 #reader {
   position: relative;
@@ -299,6 +301,7 @@ body.is-resizing .resize-rail::after {
   font: 12px/1.4 var(--sans);
 }
 #article { min-width: 0; overflow-wrap: anywhere; }
+@layer folio-prose {
 #article h1, #article h2, #article h3, #article h4, #article h5, #article h6 {
   line-height: 1.28;
   font-weight: 650;
@@ -380,6 +383,7 @@ code { font-family: var(--mono); font-size: .86em; }
   border-radius: 5px;
   background: var(--well);
   border: 1px solid var(--rule);
+}
 }
 .code-block {
   position: relative;
@@ -875,6 +879,7 @@ code { font-family: var(--mono); font-size: .86em; }
   border-top-left-radius: 2px;
   clip-path: polygon(0 0, 100% 0, 0 100%);
 }
+@layer folio-prose {
 .table-scroll {
   position: relative;
   overflow-x: auto;
@@ -892,6 +897,7 @@ code { font-family: var(--mono); font-size: .86em; }
 .table-scroll .col-compact { white-space: nowrap; }
 .table-scroll table.is-resized :is(td, th) { white-space: normal; overflow-wrap: break-word; }
 .table-scroll table.is-resized :is(td, th) code { overflow-wrap: anywhere; }
+}
 .col-resize-handle {
   position: absolute;
   top: 0;
@@ -1267,6 +1273,47 @@ dialog#lightbox::backdrop { background: transparent; }
   max-width: none;
   max-height: none;
   pointer-events: none;
+}
+
+#article > .doc-error-card {
+  max-width: 520px;
+  margin: min(14vh, 96px) auto 0;
+  padding: 28px 30px;
+  border: 1px solid var(--rule);
+  border-radius: 12px;
+  background: var(--well);
+  font-family: var(--sans);
+}
+.doc-error-eyebrow {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--subtle);
+  letter-spacing: 0.02em;
+  margin-bottom: 6px;
+}
+#article .doc-error-title {
+  margin: 0 0 10px;
+  font-size: 20px;
+  line-height: 1.3;
+  font-weight: 620;
+  color: var(--ink);
+}
+#article .doc-error-book {
+  margin: 0 0 10px;
+  font-size: 13.5px;
+  font-weight: 500;
+  color: var(--muted);
+}
+#article .doc-error-desc {
+  margin: 0 0 22px;
+  font-size: 13.5px;
+  line-height: 1.6;
+  color: var(--muted);
+}
+.doc-error-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
 }
 
 @media (prefers-reduced-motion: reduce) {

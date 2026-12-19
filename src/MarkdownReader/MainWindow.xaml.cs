@@ -14,6 +14,7 @@ using System.Windows.Media.Animation;
 using System.Windows.Threading;
 using Microsoft.Web.WebView2.Core;
 using Microsoft.Win32;
+using MarkdownReader.Plugins.Abstractions;
 using MarkdownReader.Services;
 using Wpf.Ui.Appearance;
 using FluentWindow = Wpf.Ui.Controls.FluentWindow;
@@ -24,32 +25,26 @@ namespace MarkdownReader;
 public partial class MainWindow : FluentWindow
 {
     private const string CanvasUrl = "https://folio.local/index.html";
-    private const string MediaUrl = "https://media.folio.local/image";
     private const double SidebarExpandedWidth = 228;
     private const double SheetOuterMargin = 8;
     private const double SidebarInsetDip = SidebarExpandedWidth - SheetOuterMargin;
     private const int WmSettingChange = 0x001A;
     private const int WmDwmColorizationColorChanged = 0x0320;
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
-    private static readonly HashSet<string> ImageTypes = new(StringComparer.OrdinalIgnoreCase)
-        { ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".bmp", ".ico", ".avif" };
     private readonly PortableStateService storage = new();
     private readonly SystemAccentService accentService = new();
+    private readonly DocumentPluginRegistry plugins = PluginComposition.CreateRegistry();
+    private readonly DocumentHostContext hostContext;
+    private readonly DocumentSessionController sessions;
     private readonly PortableState state;
     private readonly string? startupPath;
     private HwndSource? windowSource;
-    private LiveFileWatcherService? documentWatcher;
     private LiveFileWatcherService? workspaceWatcher;
-    private LiveFileWatcherService? mediaWatcher;
     private WorkspaceEntry? workspace;
-    private Document? document;
-    private int documentRequest;
-    private int reloadingRequest;
     private int workspaceRequest;
     private bool canvasReady;
     private bool followsSystem;
     private bool applyingTheme;
-    private bool documentReloadPending;
     private bool sidebarOpen = true;
     private int lastRegionLeft = -1;
     private int lastRegionWidth = -1;
@@ -59,7 +54,6 @@ public partial class MainWindow : FluentWindow
 
     private sealed record SidebarHover(FrameworkElement Row, TextBlock Label, string Path, bool IsFile);
 
-    private sealed record Document(string? Path, string Name, string Text, DateTime Updated, bool IsExample, string Format = "markdown");
     private sealed record RecentDocument(string Path, bool IsActive)
     {
         public string Name => System.IO.Path.GetFileName(Path);
@@ -71,6 +65,16 @@ public partial class MainWindow : FluentWindow
     {
         this.startupPath = startupPath;
         state = storage.Load();
+        hostContext = new DocumentHostContext(
+            Send,
+            SetWatchStatus,
+            message => ShowError(message),
+            () => workspace?.Path,
+            () => state.Reading.RememberProgress,
+            state.GetReadingProgress,
+            state.GetPluginProgress,
+            SavePluginProgress);
+        sessions = new DocumentSessionController(plugins, hostContext);
         InitializeComponent();
         SetSidebarOpen(state.SidebarOpen, animate: false, persist: false);
         ApplyTheme(watchSystem: false);
@@ -114,10 +118,11 @@ public partial class MainWindow : FluentWindow
             core.SetVirtualHostNameToFolderMapping("folio.local", System.IO.Path.Combine(AppContext.BaseDirectory, "Assets", "Web"),
                 CoreWebView2HostResourceAccessKind.Deny);
             core.NavigationStarting += (_, navigation) => navigation.Cancel = navigation.Uri.Split('#')[0] != CanvasUrl;
+            core.FrameNavigationStarting += (_, navigation) => navigation.Cancel = true;
             core.NewWindowRequested += (_, request) => request.Handled = true;
-            core.AddWebResourceRequestedFilter("https://media.folio.local/*", CoreWebView2WebResourceContext.Image,
-                CoreWebView2WebResourceRequestSourceKinds.Document);
-            core.WebResourceRequested += ServeImage;
+            foreach (var route in plugins.WebResourcePlugins.SelectMany(plugin => plugin.ResourceRoutes))
+                core.AddWebResourceRequestedFilter(route.UriPattern, route.Context, route.SourceKinds);
+            core.WebResourceRequested += OnWebResourceRequested;
             core.WebMessageReceived += ReceiveMessage;
             core.Navigate(CanvasUrl);
             UpdateCanvasRegion();
@@ -265,81 +270,110 @@ public partial class MainWindow : FluentWindow
         if (args.Source.Split('#')[0] != CanvasUrl)
             return;
 
-        using var json = JsonDocument.Parse(args.WebMessageAsJson);
-        var message = json.RootElement;
-        if (message.ValueKind != JsonValueKind.Object ||
-            !message.TryGetProperty("action", out var action) || action.ValueKind != JsonValueKind.String)
-            return;
-
-        switch (action.GetString())
+        JsonDocument json;
+        try
         {
-            case "ready":
-                canvasReady = true;
-                SendFonts();
-                SendSettings();
-                UpdateRecent();
-                if (document is { } current)
-                    Send(new { type = "document", document = current, live = false, progress = GetSavedProgress(current) });
-                break;
-            case "openFile":
-                ChooseFile(this, new RoutedEventArgs());
-                break;
-            case "openFolder":
-                ChooseFolder(this, new RoutedEventArgs());
-                break;
-            case "home":
-                GoHome();
-                break;
-            case "toggleSidebar":
-                ToggleSidebar(this, new RoutedEventArgs());
-                break;
-            case "openRecent" when message.TryGetProperty("path", out var recent) && recent.ValueKind == JsonValueKind.String:
-                if (state.Recent.FirstOrDefault(path => path == recent.GetString()) is { } path)
-                    await OpenDocument(path);
-                break;
-            case "removeRecent" when message.TryGetProperty("path", out var removed) && removed.ValueKind == JsonValueKind.String:
-                RemoveRecent(removed.GetString()!);
-                break;
-            case "clearRecent":
-                ClearRecent();
-                break;
-            case "example":
-                await OpenDocument(System.IO.Path.Combine(AppContext.BaseDirectory, "Assets", "Web", "example.md"), example: true);
-                break;
-            case "drop":
-                if (args.AdditionalObjects?.OfType<CoreWebView2File>().FirstOrDefault() is { Path: { Length: > 0 } droppedPath })
-                    await Import(droppedPath);
-                break;
-            case "settings" when message.TryGetProperty("reading", out var reading):
-                try
-                {
-                    if (reading.Deserialize<ReadingSettings>(Json) is not { } settings)
-                        break;
-                    state.Reading = settings.Normalize();
-                    ApplyTheme();
-                    SaveState();
-                }
-                catch (JsonException)
-                {
-                }
-                break;
-            case "progress" when message.TryGetProperty("path", out var progressPath) && progressPath.ValueKind == JsonValueKind.String
-                && message.TryGetProperty("ratio", out var ratioElement) && ratioElement.ValueKind == JsonValueKind.Number:
-                SaveProgress(progressPath.GetString()!, ratioElement.GetDouble());
-                break;
-            case "externalLink" when message.TryGetProperty("url", out var link) && link.ValueKind == JsonValueKind.String:
-                if (Uri.TryCreate(link.GetString(), UriKind.Absolute, out var uri) && uri.Scheme is "http" or "https" or "mailto")
-                {
+            json = JsonDocument.Parse(args.WebMessageAsJson);
+        }
+        catch (JsonException)
+        {
+            return;
+        }
+
+        using (json)
+        {
+            var message = json.RootElement;
+            if (message.ValueKind != JsonValueKind.Object ||
+                !message.TryGetProperty("action", out var action) || action.ValueKind != JsonValueKind.String)
+                return;
+
+            switch (action.GetString())
+            {
+                case "ready":
+                    canvasReady = true;
+                    SendFonts();
+                    SendSettings();
+                    UpdateRecent();
+                    if (sessions.BuildReplayPayload() is { } replay)
+                        Send(replay);
+                    break;
+                case "openFile":
+                    ChooseFile(this, new RoutedEventArgs());
+                    break;
+                case "openFolder":
+                    ChooseFolder(this, new RoutedEventArgs());
+                    break;
+                case "home":
+                    GoHome();
+                    break;
+                case "toggleSidebar":
+                    ToggleSidebar(this, new RoutedEventArgs());
+                    break;
+                case "openRecent" when message.TryGetProperty("path", out var recent) && recent.ValueKind == JsonValueKind.String:
+                    if (state.Recent.FirstOrDefault(path => path == recent.GetString() && plugins.IsSupported(path)) is { } path)
+                        await OpenDocument(path);
+                    break;
+                case "removeRecent" when message.TryGetProperty("path", out var removed) && removed.ValueKind == JsonValueKind.String:
+                    RemoveRecent(removed.GetString()!);
+                    break;
+                case "clearRecent":
+                    ClearRecent();
+                    break;
+                case "example":
+                    await OpenDocument(System.IO.Path.Combine(AppContext.BaseDirectory, "Assets", "Web", "example.md"), example: true);
+                    break;
+                case "drop":
+                    if (args.AdditionalObjects?.OfType<CoreWebView2File>().FirstOrDefault() is { Path: { Length: > 0 } droppedPath })
+                        await Import(droppedPath);
+                    break;
+                case "settings" when message.TryGetProperty("reading", out var reading):
                     try
                     {
-                        Process.Start(new ProcessStartInfo(uri.AbsoluteUri) { UseShellExecute = true });
+                        if (reading.Deserialize<ReadingSettings>(Json) is not { } settings)
+                            break;
+                        state.Reading = settings.Normalize();
+                        ApplyTheme();
+                        SaveState();
                     }
-                    catch (System.ComponentModel.Win32Exception error)
+                    catch (JsonException)
                     {
-                        ShowError($"无法打开链接：{error.Message}");
                     }
-                }
-                break;
+                    break;
+                case "progress" when message.TryGetProperty("path", out var progressPath) && progressPath.ValueKind == JsonValueKind.String
+                    && message.TryGetProperty("ratio", out var ratioElement) && ratioElement.ValueKind == JsonValueKind.Number:
+                    SaveProgress(progressPath.GetString()!, ratioElement.GetDouble());
+                    break;
+                case "plugin":
+                    try
+                    {
+                        await sessions.TryDispatchPluginMessageAsync(message);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                    }
+                    catch (DocumentOpenException error)
+                    {
+                        ShowError(error.Message, error);
+                    }
+                    catch (Exception error) when (DocumentSessionController.IsRecoverableDocumentError(error) || error is JsonException or ArgumentException)
+                    {
+                        ShowError(error.Message);
+                    }
+                    break;
+                case "externalLink" when message.TryGetProperty("url", out var link) && link.ValueKind == JsonValueKind.String:
+                    if (Uri.TryCreate(link.GetString(), UriKind.Absolute, out var uri) && uri.Scheme is "http" or "https" or "mailto")
+                    {
+                        try
+                        {
+                            Process.Start(new ProcessStartInfo(uri.AbsoluteUri) { UseShellExecute = true });
+                        }
+                        catch (System.ComponentModel.Win32Exception error)
+                        {
+                            ShowError($"无法打开链接：{error.Message}");
+                        }
+                    }
+                    break;
+            }
         }
     }
 
@@ -364,91 +398,25 @@ public partial class MainWindow : FluentWindow
         Send(new { type = "fonts", fonts });
     }
 
-    private void ServeImage(object? sender, CoreWebView2WebResourceRequestedEventArgs args)
+    private async void OnWebResourceRequested(object? sender, CoreWebView2WebResourceRequestedEventArgs args)
     {
-        var uri = new Uri(args.Request.Uri);
-        var rawQuery = uri.Query.TrimStart('?');
-        var refreshSplit = rawQuery.IndexOf("&t=", StringComparison.OrdinalIgnoreCase);
-        if (refreshSplit >= 0)
-            rawQuery = rawQuery[..refreshSplit];
-        var relative = Uri.UnescapeDataString(rawQuery).Replace('/', '\\');
-        if (document?.Path is { } path && uri.GetLeftPart(UriPartial.Path) == MediaUrl &&
-            !System.IO.Path.IsPathRooted(relative) && relative.IndexOfAny([':', '\0']) < 0 &&
-            ImageTypes.Contains(System.IO.Path.GetExtension(relative)))
+        var core = Canvas.CoreWebView2;
+        if (core is null)
+            return;
+
+        try
         {
-            try
-            {
-                var docDir = System.IO.Path.GetFullPath(System.IO.Path.GetDirectoryName(path)!);
-                var root = GetMediaRoot(path);
-                var source = System.IO.Path.GetFullPath(relative, docDir);
-                if (!IsWithinRoot(source, root))
-                {
-                    args.Response = Canvas.CoreWebView2.Environment.CreateWebResourceResponse(Stream.Null, 403, "Forbidden", "");
-                    return;
-                }
-                var contentType = System.IO.Path.GetExtension(source).ToLowerInvariant() switch
-                {
-                    ".svg" => "image/svg+xml",
-                    ".jpg" or ".jpeg" => "image/jpeg",
-                    ".ico" => "image/x-icon",
-                    var extension => $"image/{extension[1..]}"
-                };
-                args.Response = Canvas.CoreWebView2.Environment.CreateWebResourceResponse(
-                    File.Open(source, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete),
-                    200, "OK", $"Content-Type: {contentType}\r\nCache-Control: no-store");
-                return;
-            }
-            catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException)
-            {
-            }
+            if (!await sessions.TryHandleWebResourceAsync(args, core) && Canvas.CoreWebView2 is not null)
+                args.Response = core.Environment.CreateWebResourceResponse(Stream.Null, 404, "Not Found", "");
         }
-        args.Response = Canvas.CoreWebView2.Environment.CreateWebResourceResponse(Stream.Null, 404, "Not Found", "");
-    }
-
-    private string GetMediaRoot(string documentPath)
-    {
-        var docDir = System.IO.Path.GetFullPath(System.IO.Path.GetDirectoryName(documentPath)!);
-        return workspace is not null && IsWithinRoot(documentPath, workspace.Path)
-            ? System.IO.Path.GetFullPath(workspace.Path)
-            : docDir;
-    }
-
-    private static bool IsWithinRoot(string targetPath, string rootPath)
-    {
-        var normalizedTarget = ResolveRealPath(targetPath)
-            .TrimEnd(System.IO.Path.DirectorySeparatorChar, System.IO.Path.AltDirectorySeparatorChar);
-        var normalizedRoot = ResolveRealPath(rootPath)
-            .TrimEnd(System.IO.Path.DirectorySeparatorChar, System.IO.Path.AltDirectorySeparatorChar);
-        return StringComparer.OrdinalIgnoreCase.Equals(normalizedTarget, normalizedRoot) ||
-            normalizedTarget.StartsWith(normalizedRoot + System.IO.Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
-    }
-
-    private static string ResolveRealPath(string path)
-    {
-        var full = System.IO.Path.GetFullPath(path);
-        var root = System.IO.Path.GetPathRoot(full);
-        if (string.IsNullOrEmpty(root))
-            return full;
-
-        var current = root;
-        var segments = full[root.Length..].Split(
-            [System.IO.Path.DirectorySeparatorChar, System.IO.Path.AltDirectorySeparatorChar],
-            StringSplitOptions.RemoveEmptyEntries);
-        foreach (var segment in segments)
+        catch (Exception error) when (error is ObjectDisposedException or InvalidOperationException or COMException)
         {
-            current = System.IO.Path.Combine(current, segment);
-            if (Directory.Exists(current))
-            {
-                if (new DirectoryInfo(current).ResolveLinkTarget(true) is { } target)
-                    current = target.FullName;
-            }
-            else if (File.Exists(current))
-            {
-                if (new FileInfo(current).ResolveLinkTarget(true) is { } target)
-                    current = target.FullName;
-            }
         }
-        return System.IO.Path.GetFullPath(current);
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidDataException or ArgumentException)
+        {
+            if (Canvas.CoreWebView2 is not null && args.Response is null)
+                args.Response = core.Environment.CreateWebResourceResponse(Stream.Null, 500, "Internal Error", "");
+        }
     }
 
     private async Task Import(string path)
@@ -458,7 +426,7 @@ public partial class MainWindow : FluentWindow
             await OpenWorkspace(System.IO.Path.GetFullPath(path));
             return;
         }
-        if (File.Exists(path) && WorkspaceTreeService.IsSupportedDocument(path))
+        if (File.Exists(path) && plugins.IsSupported(path))
         {
             await OpenDocument(System.IO.Path.GetFullPath(path));
             return;
@@ -468,101 +436,34 @@ public partial class MainWindow : FluentWindow
 
     private async Task OpenDocument(string path, bool example = false)
     {
-        var request = ++documentRequest;
-        documentReloadPending = false;
         try
         {
-            var text = await LiveFileWatcherService.ReadAsync(path);
-            if (request != documentRequest)
+            var session = await sessions.OpenAsync(path, example);
+            if (session is null)
                 return;
 
-            documentWatcher?.Dispose();
-            documentWatcher = example ? null : new LiveFileWatcherService(
-                System.IO.Path.GetDirectoryName(path)!, System.IO.Path.GetFileName(path), false,
-                NotifyFilters.LastWrite | NotifyFilters.FileName | NotifyFilters.Size, async () => await ReloadDocument(path, request));
-            UpdateMediaWatcher(example ? null : path);
-            document = new Document(path, example ? "Folio 排版样张" : System.IO.Path.GetFileName(path),
-                text, File.GetLastWriteTimeUtc(path), example,
-                !example && WorkspaceTreeService.IsLatex(path) ? "latex" : "markdown");
-            var shortTitle = example ? document.Name : System.IO.Path.GetFileNameWithoutExtension(path);
-            DocumentName.Text = string.IsNullOrEmpty(shortTitle) ? document.Name : shortTitle;
+            DocumentName.Text = session.DisplayTitle;
             TitleSeparator.Visibility = Visibility.Visible;
             DocumentName.ToolTip = example ? null : path;
-            Title = $"{document.Name} · Folio";
-            SetWatchStatus(!example);
-            Send(new { type = "document", document, live = false, progress = GetSavedProgress(document) });
+            Title = session.WindowTitle;
+            Send(session.BuildInitialPayload(hostContext));
             if (example)
             {
                 UpdateRecent();
                 return;
             }
 
-            var existingIndex = state.Recent.FindIndex(recent => StringComparer.OrdinalIgnoreCase.Equals(recent, path));
-            if (existingIndex < 0)
-            {
-                state.Recent.Insert(0, path);
-                if (state.Recent.Count > 12)
-                    state.Recent.RemoveAt(12);
-            }
-            else if (state.Reading.AutoPromoteRecent && existingIndex > 0)
-            {
-                state.Recent.RemoveAt(existingIndex);
-                state.Recent.Insert(0, path);
-            }
+            state.RecordRecent(path);
             UpdateRecent();
             SaveState();
         }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        catch (DocumentOpenException error)
         {
-            if (request == documentRequest)
-                ShowError($"无法读取 {System.IO.Path.GetFileName(path)}：{error.Message}");
+            ShowError(error.Message, error);
         }
-    }
-
-    private async Task ReloadDocument(string path, int request)
-    {
-        if (request != documentRequest || document?.Path != path)
-            return;
-        if (reloadingRequest == request)
+        catch (Exception error) when (DocumentSessionController.IsRecoverableDocumentError(error))
         {
-            documentReloadPending = true;
-            return;
-        }
-
-        reloadingRequest = request;
-        try
-        {
-            while (true)
-            {
-                documentReloadPending = false;
-                try
-                {
-                    var text = await LiveFileWatcherService.ReadAsync(path);
-                    if (request != documentRequest || document?.Path != path)
-                        return;
-
-                    SetWatchStatus(true);
-                    if (document.Text != text)
-                    {
-                        document = document with { Text = text, Updated = File.GetLastWriteTimeUtc(path) };
-                        Send(new { type = "document", document, live = true });
-                    }
-                }
-                catch (Exception error) when (error is IOException or UnauthorizedAccessException)
-                {
-                    if (request != documentRequest || document?.Path != path)
-                        return;
-                    SetWatchStatus(false, "等待文件恢复");
-                }
-
-                if (!documentReloadPending)
-                    return;
-            }
-        }
-        finally
-        {
-            if (reloadingRequest == request)
-                reloadingRequest = 0;
+            ShowError($"无法读取 {System.IO.Path.GetFileName(path)}：{error.Message}");
         }
     }
 
@@ -576,7 +477,7 @@ public partial class MainWindow : FluentWindow
         var request = ++workspaceRequest;
         try
         {
-            var entries = await Task.Run(() => WorkspaceTreeService.Scan(path));
+            var entries = await Task.Run(() => WorkspaceTreeService.Scan(path, plugins.IsSupported));
             if (request != workspaceRequest)
                 return;
 
@@ -591,48 +492,14 @@ public partial class MainWindow : FluentWindow
             }
             workspace = entries;
             RenderWorkspace();
-            if (!refresh && document is { IsExample: false, Path: { } docPath })
-                UpdateMediaWatcher(docPath);
+            if (!refresh)
+                sessions.OnWorkspaceChanged(workspace.Path);
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException)
         {
             if (request == workspaceRequest && !refresh)
                 ShowError($"无法打开文件夹：{error.Message}");
         }
-    }
-
-    private void UpdateMediaWatcher(string? documentPath)
-    {
-        mediaWatcher?.Dispose();
-        mediaWatcher = null;
-        if (string.IsNullOrEmpty(documentPath))
-            return;
-
-        var watchRoot = GetMediaRoot(documentPath);
-        if (!Directory.Exists(watchRoot))
-            return;
-
-        var docDir = System.IO.Path.GetDirectoryName(documentPath)!;
-        mediaWatcher = new LiveFileWatcherService(
-            watchRoot, "*.*", true,
-            NotifyFilters.LastWrite | NotifyFilters.FileName | NotifyFilters.Size,
-            paths =>
-            {
-                if (document?.Path != documentPath)
-                    return;
-                if (paths is null)
-                {
-                    Send(new { type = "refreshMedia", tick = DateTime.UtcNow.Ticks, paths = (string[]?)null });
-                    return;
-                }
-                var changedImages = paths
-                    .Where(p => ImageTypes.Contains(System.IO.Path.GetExtension(p)))
-                    .Select(p => System.IO.Path.GetRelativePath(docDir, p).Replace('\\', '/'))
-                    .Distinct(StringComparer.OrdinalIgnoreCase)
-                    .ToArray();
-                if (changedImages.Length > 0)
-                    Send(new { type = "refreshMedia", tick = DateTime.UtcNow.Ticks, paths = changedImages });
-            });
     }
 
     private void RenderWorkspace()
@@ -657,7 +524,7 @@ public partial class MainWindow : FluentWindow
             if (Build(child) is { } childItem)
                 WorkspaceTree.Items.Add(childItem);
         WorkspaceHint.Visibility = WorkspaceTree.Items.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
-        WorkspaceHint.Text = filter.Length > 0 ? "没有匹配的文档" : "文件夹内没有 Markdown / LaTeX 文档";
+        WorkspaceHint.Text = filter.Length > 0 ? "没有匹配的文档" : plugins.BuildWorkspaceEmptyHint();
 
         static int CountFiles(WorkspaceEntry entry) =>
             (entry.IsFile ? 1 : 0) + entry.Children.Sum(CountFiles);
@@ -800,7 +667,9 @@ public partial class MainWindow : FluentWindow
         HoverCardFormatBadge.Visibility = hover.IsFile ? Visibility.Visible : Visibility.Collapsed;
         if (hover.IsFile)
         {
-            HoverCardFormat.Text = WorkspaceTreeService.IsLatex(hover.Path) ? "TeX" : "MD";
+            var badge = plugins.GetBadge(hover.Path);
+            HoverCardFormat.Text = badge;
+            HoverCardFormatBadge.Visibility = string.IsNullOrEmpty(badge) ? Visibility.Collapsed : Visibility.Visible;
             HoverCardTime.Text = File.Exists(hover.Path) ? $"修改于 {File.GetLastWriteTime(hover.Path):yyyy-MM-dd HH:mm}" : "文件已移除";
         }
         else
@@ -864,34 +733,32 @@ public partial class MainWindow : FluentWindow
         workspace = null;
         state.Workspace = null;
         WorkspaceFilter.Text = "";
-        if (document is { IsExample: false, Path: { } docPath })
-            UpdateMediaWatcher(docPath);
+        sessions.OnWorkspaceChanged(null);
         RenderWorkspace();
         SaveState();
     }
 
-    private void GoHome()
+    private void ClearActiveDocumentChrome()
     {
-        documentRequest++;
-        documentReloadPending = false;
-        documentWatcher?.Dispose();
-        documentWatcher = null;
-        mediaWatcher?.Dispose();
-        mediaWatcher = null;
-        document = null;
+        sessions.Close();
         DocumentName.Text = "";
         TitleSeparator.Visibility = Visibility.Collapsed;
         DocumentName.ToolTip = null;
         Title = "Folio";
-        SetWatchStatus(false);
         UpdateRecent();
+    }
+
+    private void GoHome()
+    {
+        ClearActiveDocumentChrome();
         Send(new { type = "home" });
     }
 
     private void UpdateRecent()
     {
-        var activePath = document is { IsExample: false } ? document.Path : null;
+        var activePath = sessions.ActiveNonExamplePath;
         var recent = state.Recent
+            .Where(plugins.IsSupported)
             .Select(path => new RecentDocument(path, StringComparer.OrdinalIgnoreCase.Equals(path, activePath)))
             .ToArray();
         RecentEmptyHint.Visibility = recent.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
@@ -925,11 +792,19 @@ public partial class MainWindow : FluentWindow
         WatchDot.Visibility = active ? Visibility.Visible : Visibility.Collapsed;
     }
 
-    private void ShowError(string message)
+    private void ShowError(string message, DocumentOpenException? detail = null)
     {
+        var payload = DocumentSessionController.BuildErrorPayload(message, detail);
+        if (detail is { Kind: not DocumentOpenErrorKind.Generic })
+            ClearActiveDocumentChrome();
         if (canvasReady)
         {
-            Send(new { type = "error", message });
+            Send(payload);
+            return;
+        }
+        if (detail is { Kind: not DocumentOpenErrorKind.Generic })
+        {
+            sessions.SetPendingStartupError(payload);
             return;
         }
         HostError.Text = message;
@@ -948,24 +823,16 @@ public partial class MainWindow : FluentWindow
         }
     }
 
-    private double? GetSavedProgress(Document current) =>
-        state.Reading.RememberProgress && !current.IsExample && current.Path is { } path &&
-        state.ReadingProgress.TryGetValue(path, out var ratio) ? ratio : null;
+    private void SavePluginProgress(string pluginId, string path, JsonElement? value)
+    {
+        if (state.SetPluginProgress(pluginId, path, value))
+            SaveState();
+    }
 
     private void SaveProgress(string path, double ratio)
     {
-        if (!state.Reading.RememberProgress || string.IsNullOrWhiteSpace(path) || !double.IsFinite(ratio))
-            return;
-        if (ratio <= 0.005)
-        {
-            if (state.ReadingProgress.Remove(path))
-                SaveState();
-            return;
-        }
-        state.ReadingProgress[path] = Math.Clamp(ratio, 0, 1);
-        if (state.ReadingProgress.Count > 50)
-            state.ReadingProgress.Remove(state.ReadingProgress.Keys.First(key => !StringComparer.OrdinalIgnoreCase.Equals(key, path)));
-        SaveState();
+        if (state.SetReadingProgress(path, ratio))
+            SaveState();
     }
 
     private void OnWindowClosing(object? sender, System.ComponentModel.CancelEventArgs args)
@@ -986,7 +853,7 @@ public partial class MainWindow : FluentWindow
     private void CloseWindow(object? sender, EventArgs args)
     {
         HideSidebarHover();
-        documentRequest++;
+        sessions.Dispose();
         workspaceRequest++;
         canvasReady = false;
         windowSource?.RemoveHook(OnWindowMessage);
@@ -994,15 +861,13 @@ public partial class MainWindow : FluentWindow
         accentService.Changed -= OnSystemAccentChanged;
         accentService.Dispose();
         ApplicationThemeManager.Changed -= OnThemeChanged;
-        documentWatcher?.Dispose();
         workspaceWatcher?.Dispose();
-        mediaWatcher?.Dispose();
         Canvas.Dispose();
     }
 
     private async void ChooseFile(object sender, RoutedEventArgs args)
     {
-        var dialog = new OpenFileDialog { Filter = "文档 (*.md;*.markdown;*.tex)|*.md;*.markdown;*.tex|Markdown (*.md;*.markdown)|*.md;*.markdown|LaTeX (*.tex)|*.tex" };
+        var dialog = new OpenFileDialog { Filter = plugins.BuildFileDialogFilter() };
         if (dialog.ShowDialog(this) == true)
             await OpenDocument(dialog.FileName);
     }
@@ -1114,7 +979,7 @@ public partial class MainWindow : FluentWindow
     private void DragOverWindow(object sender, DragEventArgs args)
     {
         args.Effects = args.Data.GetData(DataFormats.FileDrop) is string[] { Length: > 0 } paths &&
-            (Directory.Exists(paths[0]) || WorkspaceTreeService.IsSupportedDocument(paths[0])) ? DragDropEffects.Copy : DragDropEffects.None;
+            (Directory.Exists(paths[0]) || plugins.IsSupported(paths[0])) ? DragDropEffects.Copy : DragDropEffects.None;
         args.Handled = true;
     }
 

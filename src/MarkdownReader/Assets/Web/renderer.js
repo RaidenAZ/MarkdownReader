@@ -18,6 +18,9 @@ const page = byId("page");
 const outlineShell = byId("outline-shell");
 const outlineCard = byId("outline-card");
 const outlinePill = byId("outline-pill");
+const outlinePillLabel = outlinePill?.querySelector("span");
+const outlineTitle = byId("outline-title");
+const outlineCollapse = byId("outline-collapse");
 const outlineItems = byId("outline-items");
 const welcome = byId("welcome");
 const query = byId("query");
@@ -41,12 +44,21 @@ CSS.highlights.set("folio-find", matches);
 CSS.highlights.set("folio-current", currentMatch);
 
 let activeDocument;
+let activeRenderer = null;
+let activePluginId = null;
+let hasActiveSession = false;
+let renderEpoch = 0;
+let progressRestoreFrame = 0;
+let customOutline = null;
+let findConfig = { placeholder: "在本文中查找", onScopeSearch: null };
 let blocks = [];
 let headings = [];
 let activeMacros = {};
 let peekRegistry = new Map();
 let lastFootnoteReturn = new Map();
 let popoverState = { trigger: null, entry: null, showTimer: null, hideTimer: null };
+let popoverRenderToken = 0;
+const loadedPlugins = new Map();
 let reading = { theme: "system", font: "sans", fontSize: 17, contentWidth: 820, outlineOpen: true, autoPromoteRecent: false, rememberProgress: false, bodyFont: "", codeFont: "" };
 let activeAccent;
 let sidebarInset = 220;
@@ -71,6 +83,8 @@ const articleObserver = new ResizeObserver(() => compensateAnchor());
 
 const bridge = window.chrome.webview;
 const send = (action, fields) => bridge.postMessage({ action, ...fields });
+const sendPluginMessage = (pluginId, kind, payload = {}) =>
+  send("plugin", { pluginId, kind, payload });
 const numberFormat = new Intl.NumberFormat("zh-CN");
 const dateFormat = new Intl.DateTimeFormat("zh-CN", { dateStyle: "medium", timeStyle: "short" });
 const alertInfo = {
@@ -1040,6 +1054,15 @@ function positionRefPopover(trigger) {
   refPopover.style.top = `${Math.round(top)}px`;
 }
 
+function registerPeekEntries(entries) {
+  peekRegistry = entries instanceof Map ? new Map(entries) : new Map();
+  if (!refPopover.hidden && popoverState.trigger) {
+    const activeKey = popoverState.trigger.dataset.peek;
+    if (!activeKey || !peekRegistry.has(activeKey) || !popoverState.trigger.isConnected) hideRefPopover(true);
+    else showRefPopover(popoverState.trigger);
+  }
+}
+
 function showRefPopover(trigger) {
   clearTimeout(popoverState.showTimer);
   clearTimeout(popoverState.hideTimer);
@@ -1047,6 +1070,7 @@ function showRefPopover(trigger) {
   const entry = key ? peekRegistry.get(key) : null;
   if (!entry) return;
 
+  const token = ++popoverRenderToken;
   if (popoverState.trigger && popoverState.trigger !== trigger) {
     popoverState.trigger.classList.remove("is-active");
   }
@@ -1059,20 +1083,44 @@ function showRefPopover(trigger) {
   refPopoverIndex.hidden = !entry.index;
   refPopoverMeta.textContent = entry.meta || "";
   refPopover.classList.toggle("is-wide", Boolean(entry.wide));
-  refPopoverJump.hidden = !entry.targetId;
+  refPopoverJump.hidden = !entry.targetId && !entry.onJump;
   setPopoverCopyIcon(false);
-  refPopoverBody.replaceChildren(entry.renderBody());
-  refPopoverBody.scrollTop = 0;
 
-  refPopover.hidden = false;
-  refPopover.classList.remove("is-visible");
-  positionRefPopover(trigger);
-  requestAnimationFrame(() => {
-    if (popoverState.trigger === trigger && !refPopover.hidden) {
+  const reveal = () => {
+    refPopover.hidden = false;
+    refPopover.classList.remove("is-visible");
+    positionRefPopover(trigger);
+    requestAnimationFrame(() => {
+      if (token === popoverRenderToken && popoverState.trigger === trigger && !refPopover.hidden) {
+        positionRefPopover(trigger);
+        refPopover.classList.add("is-visible");
+      }
+    });
+  };
+
+  const rendered = entry.renderBody();
+  if (rendered && typeof rendered.then === "function") {
+    refPopoverBody.replaceChildren(element("p", "ref-popover-loading", "加载中…"));
+    refPopoverBody.scrollTop = 0;
+    reveal();
+    rendered.then(resolved => {
+      if (token !== popoverRenderToken || popoverState.trigger !== trigger || refPopover.hidden) return;
+      if (!resolved) {
+        hideRefPopover(true);
+        return;
+      }
+      refPopoverBody.replaceChildren(resolved);
+      refPopoverBody.scrollTop = 0;
       positionRefPopover(trigger);
-      refPopover.classList.add("is-visible");
-    }
-  });
+    }).catch(() => {
+      if (token === popoverRenderToken) hideRefPopover(true);
+    });
+    return;
+  }
+
+  refPopoverBody.replaceChildren(rendered);
+  refPopoverBody.scrollTop = 0;
+  reveal();
 }
 
 function scheduleRefPopoverShow(trigger) {
@@ -1087,6 +1135,7 @@ function hideRefPopover(immediate = false) {
   clearTimeout(popoverState.showTimer);
   clearTimeout(popoverState.hideTimer);
   const closeNow = () => {
+    popoverRenderToken++;
     popoverState.trigger?.classList.remove("is-active");
     refPopover.classList.remove("is-visible");
     refPopover.hidden = true;
@@ -1274,19 +1323,16 @@ function renderNode(node, definitions) {
   }
 }
 
-function saveReadingProgress() {
+function flushProgressSave() {
   clearTimeout(progressTimer);
   progressTimer = undefined;
-  if (!reading.rememberProgress || !activeDocument || activeDocument.isExample || !activeDocument.path) return;
-  const maxScroll = manuscript.scrollHeight - manuscript.clientHeight;
-  const ratio = maxScroll > 0 && manuscript.scrollTop >= 40 ? Math.min(1, manuscript.scrollTop / maxScroll) : 0;
-  send("progress", { path: activeDocument.path, ratio });
+  activeRenderer?.saveProgress?.();
 }
 
 function scheduleProgressSave() {
-  if (!reading.rememberProgress || !activeDocument || activeDocument.isExample || !activeDocument.path) return;
+  if (!reading.rememberProgress || !activeRenderer?.saveProgress) return;
   clearTimeout(progressTimer);
-  progressTimer = setTimeout(saveReadingProgress, 500);
+  progressTimer = setTimeout(flushProgressSave, 500);
 }
 
 function extractBlockText(node) {
@@ -1450,7 +1496,6 @@ function enhanceTable(wrapper, table) {
 function renderDocument(incoming, live, savedProgress) {
   live = live && activeDocument?.path === incoming.path;
   stopAnchorSession();
-  if (!live) saveReadingProgress();
   activeDocument = incoming;
   welcome.hidden = true;
   manuscript.hidden = false;
@@ -1639,12 +1684,7 @@ function renderDocument(incoming, live, savedProgress) {
       getCopyText: () => extractBlockText(meta.def).trim()
     });
   }
-  peekRegistry = nextPeekRegistry;
-  if (!refPopover.hidden && popoverState.trigger) {
-    const activeKey = popoverState.trigger.dataset.peek;
-    if (!activeKey || !peekRegistry.has(activeKey) || !popoverState.trigger.isConnected) hideRefPopover(true);
-    else showRefPopover(popoverState.trigger);
-  }
+  registerPeekEntries(nextPeekRegistry);
 
   const flowNodes = nodes.filter(node => node.type !== "definition" && node.type !== "footnoteDefinition");
   if (orderedFootnotes.length > 0) {
@@ -1712,7 +1752,11 @@ function renderDocument(incoming, live, savedProgress) {
   updateOutline();
   if (!live || anchorIndex < 0) setManuscriptScrollTop(0);
   if (!live && reading.rememberProgress && typeof savedProgress === "number" && savedProgress > 0) {
-    requestAnimationFrame(() => {
+    const restoreEpoch = renderEpoch;
+    if (progressRestoreFrame) cancelAnimationFrame(progressRestoreFrame);
+    progressRestoreFrame = requestAnimationFrame(() => {
+      progressRestoreFrame = 0;
+      if (restoreEpoch !== renderEpoch || !hasActiveSession) return;
       const maxScroll = manuscript.scrollHeight - manuscript.clientHeight;
       if (maxScroll > 0) {
         setManuscriptScrollTop(Math.round(maxScroll * Math.min(1, savedProgress)));
@@ -1757,7 +1801,81 @@ function renderDocument(incoming, live, savedProgress) {
   if (panels.find.open) findInPage();
 }
 
+function setOutlineLabel(title) {
+  const label = title || "大纲";
+  if (outlineTitle) outlineTitle.textContent = label;
+  if (outlinePillLabel) outlinePillLabel.textContent = label;
+  outlinePill?.setAttribute("aria-label", `展开${label}`);
+  if (outlinePill) outlinePill.title = `展开${label}`;
+  outlineCollapse?.setAttribute("aria-label", `收起${label}`);
+  if (outlineCollapse) outlineCollapse.title = `收起${label}`;
+}
+
+function setOutline(items, options = {}) {
+  const { title = "大纲", activeId = null, onSelect = null } = options;
+  headings = [];
+  setOutlineLabel(title);
+  const flatItems = [];
+  const linksById = new Map();
+  const fragment = document.createDocumentFragment();
+
+  const walk = (list, depth) => {
+    for (const item of list || []) {
+      const level = typeof item.level === "number" ? item.level : depth;
+      const id = String(item.id ?? flatItems.length);
+      const text = item.label || item.title || item.text || "未命名章节";
+      const link = element("a");
+      link.append(element("span", "", text));
+      link.href = item.href || `#${encodeURIComponent(id)}`;
+      link.title = text;
+      link.dataset.outlineId = id;
+      link.style.setProperty("--level", Math.max(0, Math.min(4, level)));
+      link.addEventListener("click", event => {
+        event.preventDefault();
+        onSelect?.(item);
+        if (visibleWidth() <= 920) setOutlineOpen(false);
+      });
+      fragment.append(link);
+      flatItems.push(item);
+      linksById.set(id, link);
+      if (Array.isArray(item.children) && item.children.length) walk(item.children, level + 1);
+    }
+  };
+  walk(items, 0);
+
+  customOutline = { items: flatItems, linksById, onSelect };
+  outlineItems.replaceChildren(fragment);
+  if (activeId !== null && activeId !== undefined) setActiveOutlineId(activeId);
+  syncOutlineLayout();
+}
+
+function setActiveOutlineId(id) {
+  if (!customOutline) return;
+  const target = customOutline.linksById.get(String(id));
+  const previous = outlineItems.querySelector("[aria-current]");
+  if (previous === target) return;
+  previous?.removeAttribute("aria-current");
+  if (!target) return;
+  target.setAttribute("aria-current", "location");
+  const linkTop = target.offsetTop;
+  const linkBottom = linkTop + target.offsetHeight;
+  const viewTop = outlineItems.scrollTop;
+  const viewBottom = viewTop + outlineItems.clientHeight;
+  if (linkTop < viewTop) outlineItems.scrollTop = linkTop;
+  else if (linkBottom > viewBottom) outlineItems.scrollTop = linkBottom - outlineItems.clientHeight;
+}
+
+function clearOutline() {
+  customOutline = null;
+  headings = [];
+  setOutlineLabel("大纲");
+  outlineItems.replaceChildren();
+  syncOutlineLayout();
+}
+
 function updateOutline() {
+  customOutline = null;
+  setOutlineLabel("大纲");
   const ids = new Set();
   headings = [];
   const links = document.createDocumentFragment();
@@ -1839,20 +1957,41 @@ manuscript.addEventListener("scroll", () => {
   if (scrollFrame) return;
   scrollFrame = requestAnimationFrame(() => {
     scrollFrame = undefined;
-    refreshActiveHeading();
+    activeRenderer?.onScroll?.();
   });
   scheduleProgressSave();
 }, { passive: true });
 
-function findInPage(jump = false) {
+function configureFind(options = {}) {
+  const placeholder = options?.placeholder || "在本文中查找";
+  findConfig = {
+    placeholder,
+    onScopeSearch: typeof options?.onScopeSearch === "function" ? options.onScopeSearch : null
+  };
+  query.placeholder = placeholder;
+  query.setAttribute("aria-label", placeholder);
+}
+
+function clearFind() {
   matches.clear();
+  currentMatch.clear();
+  findIndex = -1;
+  byId("find-count").textContent = "";
+  byId("find-previous").disabled = byId("find-next").disabled = true;
+}
+
+function findInPage(jump = false) {
   const search = query.value.trim();
+  if (typeof findConfig.onScopeSearch === "function" && findConfig.onScopeSearch(search, { jump }) === true) {
+    return;
+  }
+  matches.clear();
   if (search) {
     const pattern = new RegExp(RegExp.escape(search), "giu");
     for (const block of article.children) {
       const parts = [];
       const walker = document.createTreeWalker(block, NodeFilter.SHOW_TEXT, {
-        acceptNode: node => node.parentElement.closest(".code-toolbar, .code-expand, .mermaid-status, .mermaid-canvas, .katex-mathml, [aria-hidden]:not(.katex-html, .katex-html *)")
+        acceptNode: node => node.parentElement?.closest("rt, rp, .code-toolbar, .code-expand, .mermaid-status, .mermaid-canvas, .katex-mathml, [aria-hidden]:not(.katex-html, .katex-html *)")
           ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT
       });
       while (walker.nextNode()) parts.push(walker.currentNode);
@@ -1982,11 +2121,11 @@ function applySettings(settings, dark, accent, inset) {
   byId("promote-recent-switch")?.setAttribute("aria-checked", String(Boolean(reading.autoPromoteRecent)));
   byId("remember-progress-switch")?.setAttribute("aria-checked", String(Boolean(reading.rememberProgress)));
   syncOutlineLayout();
-  if (themeChanged) refreshMermaidDiagrams();
+  activeRenderer?.onStateChange?.({ type: "settings", reading: { ...reading }, dark: Boolean(dark), themeChanged });
 }
 
 function syncOutlineLayout() {
-  const hasOutline = activeDocument && headings.length > 0;
+  const hasOutline = hasActiveSession && (customOutline ? customOutline.items.length > 0 : headings.length > 0);
   outlineShell.hidden = !hasOutline;
   if (!hasOutline) {
     manuscript.style.setProperty("--outline-clearance", "0px");
@@ -2079,7 +2218,7 @@ function showWidthToast(label) {
 }
 
 function showPanel(name, toggle = true) {
-  if (name === "find" && !activeDocument) return;
+  if (name === "find" && !hasActiveSession) return;
   const panel = panels[name];
   const wasOpen = panel.open;
   for (const other of Object.values(panels)) if (other !== panel) other.close();
@@ -2112,6 +2251,7 @@ document.addEventListener("click", event => {
   for (const panel of [panels.typography, panels.theme]) {
     if (panel.open && !panel.contains(event.target)) panel.close();
   }
+  if (event.defaultPrevented) return;
   const image = event.target.closest("#article img");
   if (image && image.src) {
     const clone = element("img");
@@ -2136,7 +2276,7 @@ document.addEventListener("click", event => {
     send("settings", { reading });
   }
   const anchor = event.target.closest("a");
-  if (!anchor) return;
+  if (!anchor || anchor.dataset.outlineId !== undefined) return;
   const target = anchor.getAttribute("href");
   if (!target) return;
   event.preventDefault();
@@ -2165,22 +2305,22 @@ document.addEventListener("click", event => {
 });
 
 article.addEventListener("pointerover", event => {
-  const badge = event.target.closest(".ref-badge[data-peek]");
+  const badge = event.target.closest("[data-peek]");
   if (badge && article.contains(badge)) scheduleRefPopoverShow(badge);
 });
 article.addEventListener("pointerout", event => {
-  const badge = event.target.closest(".ref-badge[data-peek]");
+  const badge = event.target.closest("[data-peek]");
   if (!badge) return;
   const nextTarget = event.relatedTarget;
   if (nextTarget && (badge.contains(nextTarget) || refPopover.contains(nextTarget))) return;
   hideRefPopover();
 });
 article.addEventListener("focusin", event => {
-  const badge = event.target.closest(".ref-badge[data-peek]");
+  const badge = event.target.closest("[data-peek]");
   if (badge) showRefPopover(badge);
 });
 article.addEventListener("focusout", event => {
-  const badge = event.target.closest(".ref-badge[data-peek]");
+  const badge = event.target.closest("[data-peek]");
   if (!badge) return;
   if (event.relatedTarget && refPopover.contains(event.relatedTarget)) return;
   hideRefPopover();
@@ -2191,7 +2331,15 @@ refPopover.addEventListener("pointerleave", event => {
   hideRefPopover();
 });
 refPopoverJump.addEventListener("click", () => {
-  const targetId = popoverState.entry?.targetId;
+  const entry = popoverState.entry;
+  if (!entry) return;
+  if (typeof entry.onJump === "function") {
+    const trigger = popoverState.trigger;
+    hideRefPopover(true);
+    entry.onJump(entry, trigger);
+    return;
+  }
+  const targetId = entry.targetId;
   if (!targetId) return;
   if (popoverState.trigger?.id && popoverState.trigger.classList.contains("is-footnote")) {
     lastFootnoteReturn.set(targetId, popoverState.trigger.id);
@@ -2199,7 +2347,7 @@ refPopoverJump.addEventListener("click", () => {
   jumpToTarget(targetId);
 });
 refPopoverCopy.addEventListener("click", async () => {
-  const text = popoverState.entry?.getCopyText?.();
+  const text = await popoverState.entry?.getCopyText?.();
   if (!text) return;
   try {
     await navigator.clipboard.writeText(text);
@@ -2249,7 +2397,7 @@ byId("remember-progress-switch").addEventListener("click", () => {
   reading = { ...reading, rememberProgress: !reading.rememberProgress };
   applySettings(reading, document.documentElement.dataset.theme === "dark");
   send("settings", { reading });
-  if (reading.rememberProgress) saveReadingProgress();
+  if (reading.rememberProgress) flushProgressSave();
 });
 const zoomLightbox = delta => {
   const prevScale = lightboxState.scale;
@@ -2295,7 +2443,7 @@ lightboxStage.addEventListener("pointerdown", event => {
 });
 lightboxStage.addEventListener("dblclick", resetLightboxView);
 
-window.addEventListener("pagehide", saveReadingProgress);
+window.addEventListener("pagehide", flushProgressSave);
 window.addEventListener("resize", () => {
   syncOutlineLayout();
   if (!refPopover.hidden) hideRefPopover(true);
@@ -2350,33 +2498,239 @@ panels.find.addEventListener("close", () => {
   currentMatch.clear();
 });
 
+const readerHostApi = Object.freeze({
+  article,
+  manuscript,
+  page,
+  metadata: byId("metadata"),
+  sendPluginMessage,
+  openExternalLink: url => send("externalLink", { url }),
+  openLightbox,
+  enhanceTable,
+  showNotice,
+  showManuscript() {
+    welcome.hidden = true;
+    manuscript.hidden = false;
+  },
+  getReadingState: () => ({
+    reading: { ...reading },
+    dark: document.documentElement.dataset.theme === "dark",
+    sidebarInset
+  }),
+  setScrollTop: setManuscriptScrollTop,
+  setOutline,
+  setActiveOutlineId,
+  clearOutline,
+  registerPeekEntries,
+  hideRefPopover,
+  configureFind,
+  refreshFind: (jump = false) => { if (panels.find.open) findInPage(jump); },
+  clearFind
+});
+
+function resetShellSession() {
+  if (progressRestoreFrame) {
+    cancelAnimationFrame(progressRestoreFrame);
+    progressRestoreFrame = 0;
+  }
+  stopSidebarAnchor();
+  hideRefPopover(true);
+  stopAnchorSession();
+  clearTimeout(progressTimer);
+  progressTimer = undefined;
+  clearOutline();
+  registerPeekEntries(new Map());
+  configureFind();
+  clearFind();
+  article.replaceChildren();
+  byId("metadata").replaceChildren();
+}
+
+const markdownRenderer = {
+  mount(payload) {
+    renderDocument(payload.document, Boolean(payload.live), payload.progress);
+  },
+  handleMessage(kind, payload) {
+    if (kind === "refreshMedia") refreshMedia(payload.tick, payload.paths);
+  },
+  onStateChange(change) {
+    if (change.themeChanged) refreshMermaidDiagrams();
+  },
+  onScroll() {
+    refreshActiveHeading();
+  },
+  saveProgress() {
+    if (!reading.rememberProgress || !activeDocument || activeDocument.isExample || !activeDocument.path) return;
+    const maxScroll = manuscript.scrollHeight - manuscript.clientHeight;
+    const ratio = maxScroll > 0 && manuscript.scrollTop >= 40 ? Math.min(1, manuscript.scrollTop / maxScroll) : 0;
+    send("progress", { path: activeDocument.path, ratio });
+  },
+  unmount() {
+    activeDocument = undefined;
+    blocks = [];
+    activeMacros = {};
+    lastFootnoteReturn = new Map();
+    resetShellSession();
+  }
+};
+
+function loadRenderer(format, pluginId) {
+  if (format === "markdown" || format === "latex") return Promise.resolve(markdownRenderer);
+  const key = pluginId || format;
+  if (!/^[a-z0-9-]+$/.test(key)) return Promise.reject(new Error(`Unsupported renderer plugin: ${key}`));
+  if (!loadedPlugins.has(key)) {
+    const promise = import(`./plugins/${key}/index.js`).then(async mod => {
+      const factory = mod.createRenderer || mod.default;
+      const instance = typeof factory === "function" ? await factory(readerHostApi) : factory;
+      if (!instance || typeof instance.mount !== "function" || typeof instance.unmount !== "function") {
+        throw new Error(`Invalid renderer plugin: ${key}`);
+      }
+      return instance;
+    }).catch(error => {
+      loadedPlugins.delete(key);
+      throw error;
+    });
+    loadedPlugins.set(key, promise);
+  }
+  return loadedPlugins.get(key);
+}
+
+async function mountDocumentMessage(message) {
+  const format = message.format || message.document?.format || "markdown";
+  const pluginId = message.pluginId || (format === "markdown" || format === "latex" ? "text" : format);
+  const isInPlaceLiveReload = Boolean(
+    message.live &&
+    activeRenderer === markdownRenderer &&
+    activeDocument?.path &&
+    activeDocument.path === message.document?.path
+  );
+
+  if (isInPlaceLiveReload) {
+    markdownRenderer.mount(message, readerHostApi);
+    return;
+  }
+
+  flushProgressSave();
+  const epoch = ++renderEpoch;
+  if (activeRenderer) {
+    activeRenderer.unmount();
+    activeRenderer = null;
+    activePluginId = null;
+  }
+  hasActiveSession = false;
+
+  let renderer = null;
+  try {
+    renderer = await loadRenderer(format, pluginId);
+    if (epoch !== renderEpoch) return;
+    hasActiveSession = true;
+    await renderer.mount(message, readerHostApi);
+    if (epoch !== renderEpoch) {
+      try { renderer.unmount(); } catch {}
+      resetShellSession();
+      hasActiveSession = false;
+      return;
+    }
+    activeRenderer = renderer;
+    activePluginId = pluginId;
+    syncOutlineLayout();
+  } catch (error) {
+    if (renderer) {
+      try { renderer.unmount(); } catch {}
+    }
+    if (epoch !== renderEpoch) return;
+    resetShellSession();
+    hasActiveSession = false;
+    activeRenderer = null;
+    activePluginId = null;
+    showNotice(`无法加载文档渲染器：${error?.message || error}`);
+  }
+}
+
+function goHome() {
+  flushProgressSave();
+  renderEpoch++;
+  if (activeRenderer) {
+    activeRenderer.unmount();
+    activeRenderer = null;
+    activePluginId = null;
+  }
+  hasActiveSession = false;
+  resetShellSession();
+  manuscript.hidden = true;
+  outlineShell.hidden = true;
+  manuscript.style.setProperty("--outline-clearance", "0px");
+  welcome.hidden = false;
+  panels.find.close();
+}
+
+function showDocumentErrorCard(message) {
+  flushProgressSave();
+  renderEpoch++;
+  if (activeRenderer) {
+    activeRenderer.unmount();
+    activeRenderer = null;
+    activePluginId = null;
+  }
+  hasActiveSession = false;
+  resetShellSession();
+  panels.find.close();
+  if (lightbox.open) lightbox.close();
+  outlineShell.hidden = true;
+  manuscript.style.setProperty("--outline-clearance", "0px");
+  welcome.hidden = true;
+  manuscript.hidden = false;
+
+  const isDrm = message.kind === "DrmProtected";
+  const card = element("section", "doc-error-card");
+  card.setAttribute("role", "alert");
+
+  const eyebrow = element("div", "doc-error-eyebrow", isDrm ? "DRM 保护提示" : "无法打开文档");
+  const title = element("h1", "doc-error-title", message.title || "无法读取该文档");
+  card.append(eyebrow, title);
+
+  if (message.bookTitle || message.bookAuthor) {
+    const metaText = [message.bookTitle, message.bookAuthor].filter(Boolean).join(" · ");
+    card.append(element("p", "doc-error-book", metaText));
+  }
+
+  if (message.message) {
+    card.append(element("p", "doc-error-desc", message.message));
+  }
+
+  const actions = element("div", "doc-error-actions");
+  const openBtn = element("button", "primary", "打开其他文件");
+  openBtn.type = "button";
+  openBtn.dataset.action = "openFile";
+  const homeBtn = element("button", "", "返回首页");
+  homeBtn.type = "button";
+  homeBtn.dataset.action = "home";
+  actions.append(openBtn, homeBtn);
+  card.append(actions);
+
+  article.replaceChildren(card);
+  setManuscriptScrollTop(0);
+}
+
 bridge.addEventListener("message", event => {
   const message = event.data;
   switch (message.type) {
     case "fonts": populateFonts(message.fonts); break;
     case "settings": applySettings(message.reading, message.dark, message.accent, message.sidebarInset); break;
     case "panel": showPanel(message.panel); break;
-    case "error": showNotice(message.message); break;
-    case "document": renderDocument(message.document, message.live, message.progress); break;
-    case "refreshMedia": refreshMedia(message.tick, message.paths); break;
-    case "sidebar": applySidebarInset(message.inset, message.instant); break;
-    case "home":
-      stopSidebarAnchor();
-      hideRefPopover(true);
-      stopAnchorSession();
-      saveReadingProgress();
-      activeDocument = undefined;
-      blocks = [];
-      headings = [];
-      peekRegistry = new Map();
-      lastFootnoteReturn = new Map();
-      article.replaceChildren();
-      manuscript.hidden = true;
-      outlineShell.hidden = true;
-      manuscript.style.setProperty("--outline-clearance", "0px");
-      welcome.hidden = false;
-      panels.find.close();
+    case "error":
+      if (message.kind && message.kind !== "Generic") showDocumentErrorCard(message);
+      else showNotice(message.message);
       break;
+    case "document": void mountDocumentMessage(message); break;
+    case "refreshMedia": activeRenderer?.handleMessage?.("refreshMedia", message); break;
+    case "plugin":
+      if (activeRenderer && activePluginId === message.pluginId) {
+        activeRenderer.handleMessage?.(message.kind, message.payload);
+      }
+      break;
+    case "sidebar": applySidebarInset(message.inset, message.instant); break;
+    case "home": goHome(); break;
     case "recent":
       byId("recent-section").hidden = message.recent.length === 0;
       byId("recent-list").replaceChildren(...message.recent.map(recent => {

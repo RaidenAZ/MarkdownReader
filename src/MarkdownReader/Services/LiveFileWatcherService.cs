@@ -62,19 +62,20 @@ public sealed class LiveFileWatcherService : IDisposable
             debounce.Start();
         });
 
-    public static async Task<string> ReadAsync(string path)
+    public static async Task<string> ReadAsync(string path, CancellationToken ct = default)
     {
         for (var attempt = 0; ; attempt++)
         {
+            ct.ThrowIfCancellationRequested();
             try
             {
                 await using var stream = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
                 using var reader = new StreamReader(stream);
-                return await reader.ReadToEndAsync();
+                return await reader.ReadToEndAsync(ct);
             }
             catch (IOException) when (attempt < 5)
             {
-                await Task.Delay(60);
+                await Task.Delay(60, ct);
             }
         }
     }
