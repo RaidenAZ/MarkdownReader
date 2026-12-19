@@ -143,14 +143,16 @@ a { color: var(--accent); text-decoration-thickness: 1px; text-underline-offset:
   overflow-y: auto;
   overflow-x: hidden;
   padding-inline-start: var(--sidebar-inset, 0px);
+  transition: padding-inline-start .2s cubic-bezier(.2, .8, .2, 1);
   will-change: scroll-position;
   contain: layout style;
 }
 #manuscript {
   overflow-anchor: none;
   padding-inline-end: var(--outline-clearance, 0px);
-  transition: padding-inline-end .2s cubic-bezier(.2, .8, .2, 1);
+  transition: padding-inline-start .2s cubic-bezier(.2, .8, .2, 1), padding-inline-end .2s cubic-bezier(.2, .8, .2, 1);
 }
+:root.is-sidebar-instant #welcome,
 :root.is-sidebar-instant #manuscript { transition: none; }
 
 /* 欢迎起始台 */

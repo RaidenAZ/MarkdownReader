@@ -20,7 +20,6 @@ const outlineCard = byId("outline-card");
 const outlinePill = byId("outline-pill");
 const outlineItems = byId("outline-items");
 const welcome = byId("welcome");
-const welcomeInner = welcome.querySelector(".welcome-inner");
 const query = byId("query");
 const widthToast = byId("width-toast");
 const panels = { find: byId("find-panel"), typography: byId("typography-panel"), theme: byId("theme-panel") };
@@ -51,7 +50,7 @@ let popoverState = { trigger: null, entry: null, showTimer: null, hideTimer: nul
 let reading = { theme: "system", font: "sans", fontSize: 17, contentWidth: 820, outlineOpen: true, autoPromoteRecent: false, rememberProgress: false, bodyFont: "", codeFont: "" };
 let activeAccent;
 let sidebarInset = 220;
-let sidebarFlipAnim = null;
+let sidebarAnchorFrame = 0;
 const reduceMotionQuery = window.matchMedia("(prefers-reduced-motion: reduce)");
 const visibleWidth = () => Math.max(0, window.innerWidth - sidebarInset);
 let findIndex = -1;
@@ -1315,7 +1314,7 @@ function renderDocument(incoming, live, savedProgress) {
 
   const isLatex = incoming.format === "latex";
   if (!live) {
-    clearSidebarFlip();
+    stopSidebarAnchor();
     hideRefPopover(true);
     lastFootnoteReturn = new Map();
   }
@@ -1800,9 +1799,12 @@ function applySettings(settings, dark, accent, inset) {
   const root = document.documentElement;
   const themeChanged = root.dataset.theme !== (dark ? "dark" : "light");
   root.dataset.theme = dark ? "dark" : "light";
-  if (typeof inset === "number") {
-    sidebarInset = inset;
-    root.style.setProperty("--sidebar-inset", `${inset}px`);
+  if (typeof inset === "number" && inset !== sidebarInset) {
+    sidebarInset = Math.max(0, inset);
+    root.classList.add("is-sidebar-instant");
+    root.style.setProperty("--sidebar-inset", `${sidebarInset}px`);
+    root.getBoundingClientRect();
+    root.classList.remove("is-sidebar-instant");
   }
   if (accent) activeAccent = accent;
   const palette = dark ? activeAccent?.dark : activeAccent?.light;
@@ -1874,45 +1876,56 @@ function restoreSidebarAnchor(anchor) {
   refreshActiveHeading();
 }
 
-function clearSidebarFlip() {
-  if (sidebarFlipAnim) {
-    sidebarFlipAnim.cancel();
-    sidebarFlipAnim = null;
+function stopSidebarAnchor() {
+  if (sidebarAnchorFrame) {
+    cancelAnimationFrame(sidebarAnchorFrame);
+    sidebarAnchorFrame = 0;
   }
+}
+
+function trackSidebarAnchor(anchor) {
+  stopSidebarAnchor();
+  if (!anchor) return;
+  const start = performance.now();
+  let expectedScrollTop = manuscript.scrollTop;
+  const tick = now => {
+    if (!anchor.element.isConnected || manuscript.hidden || Math.abs(manuscript.scrollTop - expectedScrollTop) > 2) {
+      sidebarAnchorFrame = 0;
+      return;
+    }
+    restoreSidebarAnchor(anchor);
+    expectedScrollTop = manuscript.scrollTop;
+    if (now - start < 240) {
+      sidebarAnchorFrame = requestAnimationFrame(tick);
+    } else {
+      sidebarAnchorFrame = 0;
+    }
+  };
+  sidebarAnchorFrame = requestAnimationFrame(tick);
 }
 
 function applySidebarInset(inset, instant) {
   hideRefPopover(true);
-  const target = !manuscript.hidden ? page : (!welcome.hidden ? welcomeInner : null);
-  const beforeLeft = target ? target.getBoundingClientRect().left : null;
-  const anchor = target === page ? captureSidebarAnchor() : null;
-  clearSidebarFlip();
+  stopSidebarAnchor();
+  const nextInset = Math.max(0, Number(inset) || 0);
+  if (nextInset === sidebarInset) return;
 
-  sidebarInset = Math.max(0, Number(inset) || 0);
+  const anchor = !manuscript.hidden ? captureSidebarAnchor() : null;
+  sidebarInset = nextInset;
   const root = document.documentElement;
-  root.classList.add("is-sidebar-instant");
+  if (instant || reduceMotionQuery.matches) {
+    root.classList.add("is-sidebar-instant");
+    root.style.setProperty("--sidebar-inset", `${sidebarInset}px`);
+    syncOutlineLayout();
+    manuscript.getBoundingClientRect();
+    root.classList.remove("is-sidebar-instant");
+    restoreSidebarAnchor(anchor);
+    return;
+  }
+
   root.style.setProperty("--sidebar-inset", `${sidebarInset}px`);
   syncOutlineLayout();
-
-  if (target === page) restoreSidebarAnchor(anchor);
-
-  const afterLeft = target ? target.getBoundingClientRect().left : null;
-  const dx = beforeLeft !== null && afterLeft !== null ? beforeLeft - afterLeft : 0;
-  root.classList.remove("is-sidebar-instant");
-
-  if (!instant && !reduceMotionQuery.matches && target && Math.abs(dx) > 0.5) {
-    const anim = target.animate(
-      [
-        { transform: `translate3d(${dx.toFixed(1)}px, 0, 0)` },
-        { transform: "translate3d(0, 0, 0)" }
-      ],
-      { duration: 220, easing: "cubic-bezier(0.2, 0.8, 0.2, 1)" }
-    );
-    sidebarFlipAnim = anim;
-    anim.onfinish = anim.oncancel = () => {
-      if (sidebarFlipAnim === anim) sidebarFlipAnim = null;
-    };
-  }
+  trackSidebarAnchor(anchor);
 }
 
 function showWidthToast(label) {
@@ -2150,7 +2163,7 @@ for (const rail of document.querySelectorAll(".resize-rail")) {
   rail.addEventListener("pointerdown", event => {
     if (event.button !== 0) return;
     event.preventDefault();
-    clearSidebarFlip();
+    stopSidebarAnchor();
     rail.setPointerCapture(event.pointerId);
     document.body.classList.add("is-resizing");
     const startX = event.clientX;
@@ -2205,7 +2218,7 @@ bridge.addEventListener("message", event => {
     case "refreshMedia": refreshMedia(message.tick, message.paths); break;
     case "sidebar": applySidebarInset(message.inset, message.instant); break;
     case "home":
-      clearSidebarFlip();
+      stopSidebarAnchor();
       hideRefPopover(true);
       stopAnchorSession();
       saveReadingProgress();
