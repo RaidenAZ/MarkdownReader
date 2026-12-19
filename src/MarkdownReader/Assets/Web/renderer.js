@@ -194,50 +194,199 @@ function configureMermaid(mermaid, dark) {
   const mode = dark ? "dark" : "light";
   if (mermaidTheme === mode) return;
   mermaidTheme = mode;
+  const palette = dark ? {
+    nodeBg: "#212630",
+    nodeBorder: "#3d4656",
+    text: "#e6ebf2",
+    title: "#cbd5e1",
+    muted: "#9aa6b8",
+    clusterBg: "#1a1e26",
+    clusterBorder: "#323a48",
+    tertiaryBg: "#252b37",
+    line: "#8b98ad",
+    edgeBg: "#1d222b",
+    edgeBorder: "#343d4d"
+  } : {
+    nodeBg: "#ffffff",
+    nodeBorder: "#cbd5e1",
+    text: "#1f2329",
+    title: "#334155",
+    muted: "#475569",
+    clusterBg: "#f8fafc",
+    clusterBorder: "#d8e0ea",
+    tertiaryBg: "#f1f5f9",
+    line: "#64748b",
+    edgeBg: "#ffffff",
+    edgeBorder: "#dce3ec"
+  };
+
   mermaid.initialize({
     startOnLoad: false,
     securityLevel: "strict",
     suppressErrorRendering: true,
+    look: "classic",
+    fontSize: 13,
+    flowchart: {
+      look: "classic",
+      useMaxWidth: true,
+      wrappingWidth: 360,
+      padding: 12,
+      nodeSpacing: 40,
+      rankSpacing: 52,
+      diagramPadding: 16,
+      subGraphTitleMargin: { top: 10, bottom: 14 }
+    },
+    sequence: {
+      look: "classic",
+      useMaxWidth: true
+    },
     theme: "base",
-    themeVariables: dark ? {
-      darkMode: true,
+    themeVariables: {
+      darkMode: dark,
       background: "transparent",
-      primaryColor: "#252c38",
-      primaryTextColor: "#e7eaf0",
-      primaryBorderColor: "#4b5568",
-      lineColor: "#8b98ad",
-      secondaryColor: "#1d2430",
-      tertiaryColor: "#1a202b",
-      fontFamily: "Segoe UI Variable Text, Microsoft YaHei UI, sans-serif"
-    } : {
-      darkMode: false,
-      background: "transparent",
-      primaryColor: "#f3f6fb",
-      primaryTextColor: "#1f2329",
-      primaryBorderColor: "#cbd5e1",
-      lineColor: "#64748b",
-      secondaryColor: "#f8fafc",
-      tertiaryColor: "#f1f5f9",
-      fontFamily: "Segoe UI Variable Text, Microsoft YaHei UI, sans-serif"
-    }
+      mainBkg: palette.nodeBg,
+      primaryColor: palette.nodeBg,
+      primaryTextColor: palette.text,
+      primaryBorderColor: palette.nodeBorder,
+      nodeBorder: palette.nodeBorder,
+      secondaryColor: palette.clusterBg,
+      secondaryTextColor: palette.text,
+      secondaryBorderColor: palette.clusterBorder,
+      clusterBkg: palette.clusterBg,
+      clusterBorder: palette.clusterBorder,
+      tertiaryColor: palette.tertiaryBg,
+      tertiaryTextColor: palette.text,
+      tertiaryBorderColor: palette.clusterBorder,
+      titleColor: palette.title,
+      lineColor: palette.line,
+      defaultLinkColor: palette.line,
+      arrowheadColor: palette.line,
+      edgeLabelBackground: palette.edgeBg,
+      strokeWidth: 1.25,
+      dropShadow: "none",
+      fontSize: "13px",
+      fontFamily: '"Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", sans-serif'
+    },
+    themeCSS: `
+      .node rect, .node polygon, .node circle, .node ellipse, .node path {
+        stroke-width: 1px !important;
+        filter: none !important;
+      }
+      .node rect { rx: 4px; ry: 4px; }
+      .cluster rect {
+        rx: 6px;
+        ry: 6px;
+        stroke-width: 1px !important;
+        filter: none !important;
+      }
+      .cluster-label {
+        font-weight: 600;
+        font-size: 12.5px;
+        letter-spacing: 0.01em;
+      }
+      .nodeLabel {
+        font-size: 13px;
+        line-height: 1.45;
+      }
+      .edgePaths path, .flowchart-link {
+        stroke-width: 1.25px !important;
+      }
+      .edgeLabel {
+        font-size: 11.5px;
+        line-height: 1.35;
+        color: ${palette.muted};
+      }
+      .edgeLabel p {
+        margin: 0;
+        padding: 0;
+        background-color: transparent !important;
+      }
+      .edgeLabel .labelBkg {
+        background-color: ${palette.edgeBg} !important;
+        border: 1px solid ${palette.edgeBorder};
+        border-radius: 4px;
+        padding: 2px 7px;
+        opacity: 1 !important;
+      }
+      .edgeLabel rect {
+        fill: ${palette.edgeBg} !important;
+        stroke: ${palette.edgeBorder};
+        stroke-width: 1px;
+        opacity: 1 !important;
+        rx: 4px;
+        ry: 4px;
+      }
+    `
   });
+}
+
+function parseMermaidSvg(svg) {
+  const xmlDoc = new DOMParser().parseFromString(svg, "image/svg+xml");
+  const xmlRoot = xmlDoc.documentElement;
+  if (xmlRoot?.tagName.toLowerCase() === "svg" && !xmlDoc.querySelector("parsererror")) {
+    if (xmlRoot.querySelector("script")) throw new Error("Unsafe SVG");
+    return xmlRoot;
+  }
+  const htmlDoc = new DOMParser().parseFromString(svg, "text/html");
+  const svgEl = htmlDoc.body?.querySelector("svg");
+  if (svgEl?.namespaceURI === "http://www.w3.org/2000/svg") {
+    if (svgEl.querySelector("script")) throw new Error("Unsafe SVG");
+    return svgEl;
+  }
+  throw new Error("Invalid SVG");
+}
+
+function formatMermaidError(error) {
+  const raw = String(error?.message || error || "").trim();
+  const lineMatch = raw.match(/(?:Lexical|Parse|Syntax)\s+error\s+on\s+line\s+(\d+)/i)
+    || raw.match(/\bline\s+(\d+)\b/i);
+  if (lineMatch) {
+    return {
+      text: `图表语法错误（第 ${lineMatch[1]} 行），已回退显示源码`,
+      detail: raw
+    };
+  }
+  if (/No diagram type detected/i.test(raw)) {
+    return {
+      text: "未识别的 Mermaid 图表类型，已回退显示源码",
+      detail: raw
+    };
+  }
+  if (/Invalid SVG|Unsafe SVG/i.test(raw)) {
+    return {
+      text: "图表渲染输出异常，已回退显示源码",
+      detail: raw
+    };
+  }
+  return {
+    text: "图表语法暂未闭合或有误，已回退显示源码",
+    detail: raw
+  };
 }
 
 async function renderMermaidCanvas(frame, source) {
   const canvas = frame.querySelector(".mermaid-canvas");
+  const status = frame.querySelector(".mermaid-status");
   const dark = document.documentElement.dataset.theme === "dark";
+  const token = String(++mermaidCounter);
+  frame.dataset.mermaidToken = token;
   try {
     const mermaid = await loadMermaid();
     configureMermaid(mermaid, dark);
-    const { svg } = await mermaid.render(`folio-mmd-${++mermaidCounter}`, source);
-    if (!frame.isConnected) return;
-    const parsed = new DOMParser().parseFromString(svg, "image/svg+xml").documentElement;
-    if (parsed.tagName.toLowerCase() !== "svg") throw new Error("Invalid SVG");
+    const { svg } = await mermaid.render(`folio-mmd-${token}`, source);
+    if (!frame.isConnected || frame.dataset.mermaidToken !== token) return;
+    const parsed = parseMermaidSvg(svg);
     canvas.replaceChildren(document.importNode(parsed, true));
     frame.classList.remove("is-error");
+    if (status) status.title = "";
     if (frame.dataset.manualSource !== "true") frame.classList.remove("is-source");
-  } catch {
-    if (!frame.isConnected) return;
+  } catch (error) {
+    if (!frame.isConnected || frame.dataset.mermaidToken !== token) return;
+    if (status) {
+      const info = formatMermaidError(error);
+      status.textContent = info.text;
+      status.title = info.detail;
+    }
     frame.classList.add("is-error", "is-source");
   }
 }
