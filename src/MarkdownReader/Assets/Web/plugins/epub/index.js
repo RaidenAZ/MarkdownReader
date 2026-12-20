@@ -202,6 +202,7 @@ export function createRenderer(host) {
             scrollToEpubFragment(item.fragment, true);
           } else {
             host.setScrollTop(0);
+            host.syncContent?.({ resetPin: true });
           }
           host.setActiveOutlineId(item.id);
           saveCurrentProgress();
@@ -228,6 +229,7 @@ export function createRenderer(host) {
     const targetEl = document.getElementById(domId);
     if (targetEl && host.article.contains(targetEl)) {
       targetEl.scrollIntoView({ block: "start", behavior: smooth ? "smooth" : "auto" });
+      host.focusSpotlightElement?.(targetEl, { pin: true, scrollGraceMs: smooth ? 520 : 0 });
       if (smooth) flashTarget(targetEl);
       return true;
     }
@@ -241,6 +243,7 @@ export function createRenderer(host) {
       host.article.querySelector(`[data-epub-id="${CSS.escape ? CSS.escape(rawFragment) : rawFragment}"]`);
     if (targetEl && host.article.contains(targetEl)) {
       targetEl.scrollIntoView({ block: "start", behavior: smooth ? "smooth" : "auto" });
+      host.focusSpotlightElement?.(targetEl, { pin: true, scrollGraceMs: smooth ? 520 : 0 });
       if (smooth) flashTarget(targetEl);
       return true;
     }
@@ -445,7 +448,7 @@ export function createRenderer(host) {
     }
   }
 
-  async function restoreChapterPosition(chapter, targetFragment, restoreProgress, saveAfter, epoch, reqId) {
+  async function restoreChapterPosition(chapter, targetFragment, restoreProgress, saveAfter, epoch, reqId, isExempt = false) {
     restoringPosition = true;
     try {
       await Promise.race([waitForAboveFoldImages(host.article, host.manuscript), delay(120)]);
@@ -463,6 +466,7 @@ export function createRenderer(host) {
       }
       updateProgressMeta();
       syncActiveTocHighlight();
+      host.syncContent?.({ exempt: isExempt });
     } finally {
       if (epoch === pluginEpoch && reqId === chapterRequestId) {
         restoringPosition = false;
@@ -512,7 +516,8 @@ export function createRenderer(host) {
     for (const bodyCls of parsed.bodyClasses || []) {
       host.article.classList.add(bodyCls);
     }
-    if (parsed.isPureImagePage || chapter.isCoverPage) {
+    const isExempt = parsed.isPureImagePage || Boolean(chapter.isCoverPage);
+    if (isExempt) {
       host.article.classList.add("is-pure-image-page");
     }
 
@@ -559,6 +564,7 @@ export function createRenderer(host) {
 
     // Post-Render Computed Contrast Guard (runs after epub.css & chapter styles are mounted)
     runContrastGuard(host.article, Boolean(host.getReadingState().dark));
+    host.syncContent?.({ exempt: isExempt, resetPin: true });
 
     const matchedSearch = pendingSearchHighlight &&
       pendingSearchHighlight.spineIndex === chapter.spineIndex &&
@@ -593,7 +599,7 @@ export function createRenderer(host) {
     host.refreshFind(false);
 
     if (targetFragment || (restoreProgress && restoreProgress.ratio > 0)) {
-      void restoreChapterPosition(chapter, targetFragment, restoreProgress, saveAfterChapterChange, epoch, reqId);
+      void restoreChapterPosition(chapter, targetFragment, restoreProgress, saveAfterChapterChange, epoch, reqId, isExempt);
     } else if (saveAfterChapterChange) {
       saveCurrentProgress();
     }
@@ -803,7 +809,10 @@ export function createRenderer(host) {
           chapterRequestId++;
           pendingSearchHighlight = null;
           if (fragment) scrollToEpubFragment(fragment, true);
-          else host.setScrollTop(0);
+          else {
+            host.setScrollTop(0);
+            host.syncContent?.({ resetPin: true });
+          }
           syncActiveTocHighlight();
           saveCurrentProgress();
           return;

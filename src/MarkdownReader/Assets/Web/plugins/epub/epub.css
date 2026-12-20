@@ -358,3 +358,27 @@
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
+
+.epub-chapter-nav,
+.epub-compat-banner {
+  transition: opacity var(--spotlight-duration, 180ms) ease;
+}
+
+:root[data-spotlight-active="true"] .epub-chapter-nav,
+:root[data-spotlight-active="true"] .epub-compat-banner {
+  opacity: var(--spotlight-chrome-dim, 0.45);
+}
+
+:root[data-spotlight-active="true"] .epub-chapter-nav:hover,
+:root[data-spotlight-active="true"] .epub-chapter-nav:focus-within,
+:root[data-spotlight-active="true"] .epub-compat-banner:hover,
+:root[data-spotlight-active="true"] .epub-compat-banner:focus-within {
+  opacity: 1;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .epub-chapter-nav,
+  .epub-compat-banner {
+    transition: none;
+  }
+}

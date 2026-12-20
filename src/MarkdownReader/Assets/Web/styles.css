@@ -40,6 +40,11 @@
   --shiki-token-link: var(--accent);
   --added: #27694b;
   --removed: #993f4c;
+  --spotlight-dim: 0.30;
+  --spotlight-context: 0.90;
+  --spotlight-hover: 0.62;
+  --spotlight-chrome-dim: 0.45;
+  --spotlight-duration: 180ms;
 }
 
 :root[data-theme="dark"] {
@@ -72,6 +77,10 @@
   --shiki-token-string-expression: #99cfad;
   --added: #90d5ad;
   --removed: #eea5aa;
+  --spotlight-dim: 0.32;
+  --spotlight-context: 0.90;
+  --spotlight-hover: 0.64;
+  --spotlight-chrome-dim: 0.45;
 }
 
 :root[data-font="serif"] { --reading-font: var(--serif); --leading: 1.84; }
@@ -1457,10 +1466,42 @@ dialog#lightbox::backdrop { background: transparent; }
   gap: 8px;
 }
 
+#article[data-spotlight="active"] [data-spotlight-unit] {
+  opacity: var(--spotlight-dim);
+  transition: opacity var(--spotlight-duration) ease;
+}
+#article[data-spotlight="active"] [data-spotlight-unit]:hover {
+  opacity: max(var(--spotlight-dim), var(--spotlight-hover));
+}
+#article[data-spotlight="active"] [data-spotlight-unit][data-spotlight-lit="context"] {
+  opacity: var(--spotlight-context);
+}
+#article[data-spotlight="active"] [data-spotlight-unit][data-spotlight-lit="context"]:hover,
+#article[data-spotlight="active"] [data-spotlight-unit][data-spotlight-lit="primary"],
+#article[data-spotlight="active"] [data-spotlight-unit].live-change,
+#article[data-spotlight="active"] .live-change [data-spotlight-unit] {
+  opacity: 1;
+}
+.doc-meta,
+#outline-shell {
+  transition: opacity var(--spotlight-duration) ease;
+}
+:root[data-spotlight-active="true"] .doc-meta,
+:root[data-spotlight-active="true"] #outline-shell {
+  opacity: var(--spotlight-chrome-dim);
+}
+:root[data-spotlight-active="true"] .doc-meta:hover,
+:root[data-spotlight-active="true"] .doc-meta:focus-within,
+:root[data-spotlight-active="true"] #outline-shell:hover,
+:root[data-spotlight-active="true"] #outline-shell:focus-within {
+  opacity: 1;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .live-change::before { animation: none; opacity: .7; }
   .ref-target-flash { animation: none; }
   .ref-popover { transition: none; }
   #welcome, #manuscript { transition: none; }
   .code-toolbar, .code-toolbar-items, .code-dock-toggle, .code-dock-toggle svg, .col-resize-handle::after { transition: none; }
+  #article[data-spotlight="active"] [data-spotlight-unit], .doc-meta, #outline-shell { transition: none; }
 }

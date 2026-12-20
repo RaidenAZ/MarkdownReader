@@ -4,6 +4,7 @@ import {
   r as gfmFromMarkdown, s as shellscript, v as mathFromMarkdown
 } from "./vendor/vendor.js";
 import { parseLatexToMdast } from "./latex.js";
+import { createSpotlightController } from "./spotlight.js";
 
 const element = (tag, className, text) => {
   const node = document.createElement(tag);
@@ -93,6 +94,13 @@ const bridge = window.chrome.webview;
 const send = (action, fields) => bridge.postMessage({ action, ...fields });
 const sendPluginMessage = (pluginId, kind, payload = {}) =>
   send("plugin", { pluginId, kind, payload });
+const spotlight = createSpotlightController({
+  article,
+  manuscript,
+  rootElement: document.documentElement,
+  onEnabledChange: enabled => send("spotlight", { enabled })
+});
+spotlight.suspend("welcome");
 const numberFormat = new Intl.NumberFormat("zh-CN");
 const dateFormat = new Intl.DateTimeFormat("zh-CN", { dateStyle: "medium", timeStyle: "short" });
 const alertInfo = {
@@ -1013,6 +1021,7 @@ function jumpToTarget(targetId) {
   if (!el) return;
   hideRefPopover(true);
   el.scrollIntoView({ behavior: "smooth", block: "center" });
+  spotlight.focusElement(el, { pin: true, scrollGraceMs: 520 });
   el.classList.remove("ref-target-flash");
   void el.offsetWidth;
   el.classList.add("ref-target-flash");
@@ -1787,11 +1796,13 @@ function renderDocument(incoming, live, savedProgress) {
       if (maxScroll > 0) {
         setManuscriptScrollTop(Math.round(maxScroll * Math.min(1, savedProgress)));
         refreshActiveHeading();
+        spotlight.onScroll();
       }
     });
   }
+  let restored = null;
   if (anchor && next.length > 0) {
-    let restored = anchor.isConnected ? anchor : null;
+    restored = anchor.isConnected ? anchor : null;
     if (!restored) {
       const priorAnchor = blocks.slice(0, anchorIndex).reverse().find(block => retained.has(block.element));
       const afterAnchor = blocks.slice(anchorIndex + 1).find(block => retained.has(block.element));
@@ -1824,6 +1835,8 @@ function renderDocument(incoming, live, savedProgress) {
   }
   blocks = next;
   refreshActiveHeading();
+  spotlight.unsuspend("welcome");
+  spotlight.sync({ exempt: false, preferredElement: restored });
   if (panels.find.open) findInPage();
 }
 
@@ -1859,6 +1872,13 @@ function setOutline(items, options = {}) {
       link.addEventListener("click", event => {
         event.preventDefault();
         onSelect?.(item);
+        if (!onSelect && item?.id) {
+          const dest = findTargetElement(String(item.id));
+          if (dest) {
+            dest.scrollIntoView({ block: "start" });
+            spotlight.focusElement(dest, { pin: true, scrollGraceMs: 520 });
+          }
+        }
         if (visibleWidth() <= 920) setOutlineOpen(false);
       });
       fragment.append(link);
@@ -1984,6 +2004,7 @@ manuscript.addEventListener("scroll", () => {
   scrollFrame = requestAnimationFrame(() => {
     scrollFrame = undefined;
     activeRenderer?.onScroll?.();
+    spotlight.onScroll();
   });
   scheduleProgressSave();
 }, { passive: true });
@@ -2523,6 +2544,7 @@ function restoreSidebarAnchor(anchor) {
   const delta = (anchor.element.getBoundingClientRect().top - manuscript.getBoundingClientRect().top) - anchor.offset;
   if (Math.abs(delta) > 0.5) setManuscriptScrollTop(Math.max(0, manuscript.scrollTop + delta));
   refreshActiveHeading();
+  spotlight.onScroll();
 }
 
 function stopSidebarAnchor() {
@@ -2595,6 +2617,7 @@ function showPanel(name, toggle = true) {
   }
   if (!panel.open) panel.show();
   if (panel === panels.find) {
+    spotlight.suspend("find");
     query.focus();
     query.select();
     if (!(wasOpen && isRemoteFindScope() && remoteFindCompletedQuery === query.value.trim())) {
@@ -2666,6 +2689,7 @@ document.addEventListener("click", event => {
     if (dest) {
       hideRefPopover(true);
       dest.scrollIntoView({ block: "start" });
+      spotlight.focusElement(dest, { pin: true, scrollGraceMs: 520 });
       if (visibleWidth() <= 920) setOutlineOpen(false);
     }
     return;
@@ -2727,11 +2751,67 @@ refPopoverCopy.addEventListener("click", async () => {
   }
 });
 
+document.addEventListener("selectionchange", () => {
+  if (typeof window.getSelection !== "function") return;
+  const selection = window.getSelection();
+  const hasSelection = Boolean(
+    selection &&
+    !selection.isCollapsed &&
+    String(selection.toString?.() ?? "").trim().length > 0 &&
+    ((selection.anchorNode && article.contains(selection.anchorNode)) ||
+      (selection.focusNode && article.contains(selection.focusNode)))
+  );
+  if (hasSelection) spotlight.suspend("selection");
+  else spotlight.unsuspend("selection");
+});
+
+article.addEventListener("toggle", event => {
+  if ((event.target?.tagName || "").toUpperCase() === "DETAILS") {
+    spotlight.sync();
+  }
+}, true);
+
 document.addEventListener("keydown", event => {
   if (event.key === "Escape") {
-    hideRefPopover(true);
-    if (lightbox.open) lightbox.close();
-    for (const panel of Object.values(panels)) panel.close();
+    if (!refPopover.hidden) {
+      hideRefPopover(true);
+    } else if (lightbox.open) {
+      lightbox.close();
+    } else if (Object.values(panels).some(panel => panel?.open)) {
+      for (const panel of Object.values(panels)) if (panel?.open) panel.close();
+    } else if (spotlight.isEnabled()) {
+      spotlight.setEnabled(false, { notify: true });
+      event.preventDefault();
+    }
+    return;
+  }
+  if (event.key === "F8" && !event.ctrlKey && !event.altKey && !event.metaKey && !event.shiftKey) {
+    if (!event.repeat) spotlight.toggle({ notify: true });
+    event.preventDefault();
+    return;
+  }
+  if (event.ctrlKey && event.shiftKey && !event.altKey && !event.metaKey && event.key.toLowerCase() === "l") {
+    if (!event.repeat) spotlight.toggle({ notify: true });
+    event.preventDefault();
+    return;
+  }
+  if (!event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey &&
+      (event.key === "ArrowUp" || event.key === "ArrowDown")) {
+    if (!spotlight.isActive()) return;
+    if (lightbox.open || Object.values(panels).some(panel => panel?.open)) return;
+    const tag = event.target?.tagName?.toLowerCase();
+    if (
+      tag === "input" ||
+      tag === "textarea" ||
+      tag === "select" ||
+      event.target?.isContentEditable ||
+      event.target?.closest?.("input, textarea, select, [contenteditable], dialog, #outline-shell")
+    ) {
+      return;
+    }
+    if (!refPopover.hidden) hideRefPopover(true);
+    if (spotlight.step(event.key === "ArrowDown" ? 1 : -1)) event.preventDefault();
+    return;
   }
   if (!event.ctrlKey || event.altKey || event.metaKey) return;
   const key = event.key.toLowerCase();
@@ -2816,6 +2896,7 @@ window.addEventListener("pagehide", flushProgressSave);
 window.addEventListener("resize", () => {
   syncOutlineLayout();
   if (!refPopover.hidden) hideRefPopover(true);
+  spotlight.onScroll();
 });
 
 for (const rail of document.querySelectorAll(".resize-rail")) {
@@ -2871,6 +2952,7 @@ panels.find.addEventListener("close", () => {
   clearRemoteFindResults();
   matches.clear();
   currentMatch.clear();
+  spotlight.unsuspend("find", { resetPin: true });
 });
 
 const readerHostApi = Object.freeze({
@@ -2886,6 +2968,7 @@ const readerHostApi = Object.freeze({
   showManuscript() {
     welcome.hidden = true;
     manuscript.hidden = false;
+    spotlight.unsuspend("welcome");
   },
   getReadingState: () => ({
     reading: { ...reading },
@@ -2914,7 +2997,9 @@ const readerHostApi = Object.freeze({
   },
   highlightInPageMatch,
   isFindOpen: () => Boolean(panels.find.open),
-  clearFind
+  clearFind,
+  syncContent: options => spotlight.sync(options),
+  focusSpotlightElement: (el, options) => spotlight.focusElement(el, options)
 });
 
 function resetShellSession() {
@@ -2931,6 +3016,7 @@ function resetShellSession() {
   registerPeekEntries(new Map());
   configureFind();
   clearFind();
+  spotlight.clear();
   article.replaceChildren();
   byId("metadata").replaceChildren();
 }
@@ -3045,6 +3131,7 @@ function goHome() {
     activePluginId = null;
   }
   hasActiveSession = false;
+  spotlight.suspend("welcome");
   resetShellSession();
   manuscript.hidden = true;
   outlineShell.hidden = true;
@@ -3099,6 +3186,8 @@ function showDocumentErrorCard(message) {
 
   article.replaceChildren(card);
   setManuscriptScrollTop(0);
+  spotlight.unsuspend("welcome");
+  spotlight.sync({ exempt: true });
 }
 
 bridge.addEventListener("message", event => {
@@ -3119,6 +3208,7 @@ bridge.addEventListener("message", event => {
       }
       break;
     case "sidebar": applySidebarInset(message.inset, message.instant); break;
+    case "spotlight": spotlight.setEnabled(Boolean(message.enabled), { notify: false }); break;
     case "home": goHome(); break;
     case "recent":
       byId("recent-section").hidden = message.recent.length === 0;

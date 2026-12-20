@@ -46,6 +46,7 @@ public partial class MainWindow : FluentWindow
     private bool followsSystem;
     private bool applyingTheme;
     private bool sidebarOpen = true;
+    private bool spotlightEnabled;
     private int lastRegionLeft = -1;
     private int lastRegionWidth = -1;
     private int lastRegionHeight = -1;
@@ -293,6 +294,7 @@ public partial class MainWindow : FluentWindow
                     canvasReady = true;
                     SendFonts();
                     SendSettings();
+                    Send(new { type = "spotlight", enabled = spotlightEnabled });
                     UpdateRecent();
                     if (sessions.BuildReplayPayload() is { } replay)
                         Send(replay);
@@ -308,6 +310,9 @@ public partial class MainWindow : FluentWindow
                     break;
                 case "toggleSidebar":
                     ToggleSidebar(this, new RoutedEventArgs());
+                    break;
+                case "spotlight" when message.TryGetProperty("enabled", out var enabled) && enabled.ValueKind is JsonValueKind.True or JsonValueKind.False:
+                    SetSpotlightEnabled(enabled.GetBoolean(), notifyCanvas: false);
                     break;
                 case "openRecent" when message.TryGetProperty("path", out var recent) && recent.ValueKind == JsonValueKind.String:
                     if (state.Recent.FirstOrDefault(path => path == recent.GetString() && plugins.IsSupported(path)) is { } path)
@@ -957,11 +962,72 @@ public partial class MainWindow : FluentWindow
         }
     }
     private void OpenFind(object sender, RoutedEventArgs args) => Send(new { type = "panel", panel = "find" });
+    private void ToggleSpotlight(object sender, RoutedEventArgs args) => SetSpotlightEnabled(!spotlightEnabled);
+
+    private void SetSpotlightEnabled(bool enabled, bool notifyCanvas = true, bool animate = true)
+    {
+        spotlightEnabled = enabled;
+        SpotlightToggleButton.ToolTip = enabled ? "退出专注阅读 (F8 / Esc)" : "开启专注阅读 (F8)";
+        AutomationProperties.SetName(SpotlightToggleButton, enabled ? "退出专注阅读" : "开启专注阅读");
+        UpdateSpotlightIcon(enabled, animate);
+        if (notifyCanvas)
+            Send(new { type = "spotlight", enabled });
+    }
+
+    private void UpdateSpotlightIcon(bool enabled, bool animate)
+    {
+        var reduceMotion = !animate || !SystemParameters.ClientAreaAnimation;
+        var duration = TimeSpan.FromMilliseconds(160);
+        var ease = new CubicEase { EasingMode = EasingMode.EaseOut };
+
+        void Anim<T>(T target, DependencyProperty prop, double to) where T : DependencyObject, IAnimatable
+        {
+            if (reduceMotion)
+            {
+                target.BeginAnimation(prop, null);
+                target.SetValue(prop, to);
+                return;
+            }
+            target.BeginAnimation(prop, new DoubleAnimation { To = to, Duration = duration, EasingFunction = ease });
+        }
+
+        Anim(SpotlightTopLine, OpacityProperty, enabled ? 0.24 : 0.92);
+        Anim(SpotlightTopScale, ScaleTransform.ScaleXProperty, enabled ? 0.72 : 1.0);
+        Anim(SpotlightTopOffset, TranslateTransform.YProperty, enabled ? -0.65 : 0.0);
+        Anim(SpotlightBottomLine, OpacityProperty, enabled ? 0.24 : 0.92);
+        Anim(SpotlightBottomScale, ScaleTransform.ScaleXProperty, enabled ? 0.72 : 1.0);
+        Anim(SpotlightBottomOffset, TranslateTransform.YProperty, enabled ? 0.65 : 0.0);
+        Anim(SpotlightMidIdleLine, OpacityProperty, enabled ? 0.0 : 0.92);
+        Anim(SpotlightMidActiveLine, OpacityProperty, enabled ? 1.0 : 0.0);
+        Anim(SpotlightMidActiveScale, ScaleTransform.ScaleXProperty, enabled ? 1.0 : 0.72);
+        Anim(SpotlightLeftBracket, OpacityProperty, enabled ? 0.95 : 0.0);
+        Anim(SpotlightLeftOffset, TranslateTransform.XProperty, enabled ? 0.0 : -1.6);
+        Anim(SpotlightRightBracket, OpacityProperty, enabled ? 0.95 : 0.0);
+        Anim(SpotlightRightOffset, TranslateTransform.XProperty, enabled ? 0.0 : 1.6);
+    }
+
     private void OpenTypography(object sender, RoutedEventArgs args) => Send(new { type = "panel", panel = "typography" });
     private void OpenTheme(object sender, RoutedEventArgs args) => Send(new { type = "panel", panel = "theme" });
 
     private void OnWindowKey(object sender, KeyEventArgs args)
     {
+        if (Keyboard.Modifiers == ModifierKeys.None && args.Key == Key.Escape &&
+            spotlightEnabled && !WorkspaceFilter.IsKeyboardFocusWithin && !Canvas.IsKeyboardFocusWithin)
+        {
+            SetSpotlightEnabled(false);
+            args.Handled = true;
+            return;
+        }
+
+        if ((Keyboard.Modifiers == ModifierKeys.None && args.Key == Key.F8) ||
+            (Keyboard.Modifiers == (ModifierKeys.Control | ModifierKeys.Shift) && args.Key == Key.L))
+        {
+            if (!args.IsRepeat)
+                SetSpotlightEnabled(!spotlightEnabled);
+            args.Handled = true;
+            return;
+        }
+
         if (Keyboard.Modifiers != ModifierKeys.Control)
             return;
 
