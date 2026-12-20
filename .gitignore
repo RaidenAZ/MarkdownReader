@@ -31,3 +31,7 @@ data/
 Thumbs.db
 Desktop.ini
 .DS_Store
+
+# Program skills & local ticket scratch
+.agents/
+.scratch/

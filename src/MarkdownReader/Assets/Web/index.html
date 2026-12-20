@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data: https://media.folio.local; base-uri 'none'; form-action 'none'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self' https://epub.folio.local; img-src 'self' data: https://media.folio.local https://epub.folio.local; base-uri 'none'; form-action 'none'">
   <title>Folio</title>
   <link rel="stylesheet" href="./vendor/katex.css">
   <link rel="stylesheet" href="./styles.css">
@@ -18,14 +18,14 @@
           <span>Living Manuscript on Mica</span>
         </div>
         <h1 id="welcome-title">Folio</h1>
-        <p class="welcome-lead">安静阅读本地 Markdown 与 LaTeX 文档，毫秒级无损同步外部编辑。</p>
+        <p class="welcome-lead">安静阅读本地 Markdown、LaTeX 与 EPUB 文档，毫秒级无损同步外部编辑。</p>
         <div class="import-area">
           <div class="actions">
             <button class="primary" data-action="openFile">打开文件</button>
             <button data-action="openFolder">打开文件夹</button>
             <button class="sample-action" data-action="example">阅读排版样张</button>
           </div>
-          <span class="drop-hint">也可直接将 .md / .tex 文件或文件夹拖入窗口任意位置</span>
+          <span class="drop-hint">也可直接将 .md / .tex / .epub 文件或文件夹拖入窗口任意位置</span>
         </div>
         <section id="recent-section" hidden>
           <div class="recent-header">
@@ -81,12 +81,14 @@
   <div id="width-toast" hidden></div>
   <dialog id="find-panel" aria-label="页内查找">
     <div class="find-row">
+      <div id="find-scope" class="segments find-scope" role="group" aria-label="查找范围" hidden></div>
       <input id="query" type="search" placeholder="在本文中查找" aria-label="在本文中查找">
       <output id="find-count" aria-live="polite"></output>
       <button class="icon" id="find-previous" title="上一个匹配" aria-label="上一个匹配">↑</button>
       <button class="icon" id="find-next" title="下一个匹配" aria-label="下一个匹配">↓</button>
       <button class="icon" data-close title="关闭" aria-label="关闭">×</button>
     </div>
+    <div id="find-results" class="find-results" hidden role="listbox" aria-label="查找结果"></div>
   </dialog>
   <dialog id="typography-panel" class="settings-panel" aria-labelledby="typography-title">
     <header><strong id="typography-title">排版</strong><button class="icon" data-close aria-label="关闭" title="关闭">×</button></header>

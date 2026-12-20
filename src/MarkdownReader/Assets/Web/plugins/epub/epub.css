@@ -1,0 +1,384 @@
+/* Folio EPUB Plugin Stylesheet — dynamically mounted only while reading EPUB */
+
+/* Establish exact CSS Cascade Level 5 layer order:
+   folio-prose (Markdown defaults in styles.css) < epub-base < epub-author < unlayered guardrails */
+@layer folio-prose, epub-base, epub-author;
+
+@layer epub-base {
+  #article.epub-root {
+    font-family: var(--reading-font);
+    font-size: var(--reading-size);
+    line-height: max(1.68, var(--leading));
+    color: var(--ink);
+    background: transparent;
+  }
+
+  #article.epub-root p {
+    margin-block: 0.55em;
+    line-height: max(1.68, var(--leading));
+  }
+
+  #article.epub-root h1,
+  #article.epub-root h2,
+  #article.epub-root h3,
+  #article.epub-root h4,
+  #article.epub-root h5,
+  #article.epub-root h6 {
+    color: inherit;
+    margin-block: 1.2em 0.5em;
+  }
+
+  #article.epub-root blockquote {
+    margin-inline: 1.4em;
+    padding: 0;
+    border: 0;
+    border-radius: 0;
+    background: transparent;
+    color: inherit;
+  }
+
+  #article.epub-root a {
+    color: var(--accent);
+    text-decoration-thickness: 1px;
+    text-underline-offset: 0.2em;
+  }
+
+  #article.epub-root .epub-scene-break {
+    margin-block: 0.9em;
+    min-height: 0.9em;
+    text-indent: 0;
+  }
+
+  #article.epub-root ruby {
+    ruby-align: center;
+    ruby-position: over;
+  }
+
+  #article.epub-root rt {
+    font-size: 0.55em;
+    line-height: 1.1;
+    color: var(--muted);
+  }
+
+  #article.epub-root figure.epub-cover {
+    margin: 0.6em auto 1.2em;
+    text-align: center;
+  }
+
+  #article.epub-root figure.epub-cover img {
+    max-width: 100%;
+    max-height: min(76vh, 880px);
+    width: auto;
+    height: auto;
+    object-fit: contain;
+    border-radius: 6px;
+  }
+
+  #article.epub-root img {
+    max-width: 100%;
+    height: auto;
+    border-radius: 4px;
+    cursor: zoom-in;
+  }
+
+  /* Layout tables (e.g., title-page decorative frames like table.iiii): zero outer card border or data-table chrome */
+  #article.epub-root table.epub-layout-table {
+    border-collapse: collapse;
+    border: 0;
+    background: transparent;
+    max-width: 100%;
+  }
+
+  #article.epub-root table.epub-layout-table td,
+  #article.epub-root table.epub-layout-table th {
+    border: 0;
+    background: transparent;
+    padding: 0;
+  }
+
+  /* Data tables wrapped in .table-scroll */
+  #article.epub-root .epub-data-table-wrap {
+    max-width: 100%;
+    overflow-x: auto;
+    margin-block: 1em;
+    border: 1px solid var(--rule);
+    border-radius: 8px;
+  }
+
+  #article.epub-root table.epub-data-table {
+    border-collapse: collapse;
+    width: auto;
+    min-width: 100%;
+    font-size: 0.92em;
+  }
+
+  #article.epub-root table.epub-data-table th,
+  #article.epub-root table.epub-data-table td {
+    border: 1px solid var(--rule-strong);
+    padding: 0.45em 0.7em;
+    vertical-align: top;
+  }
+
+  #article.epub-root table.epub-data-table thead th {
+    background: var(--well);
+    font-weight: 600;
+  }
+
+  /* MathML Core baseline */
+  #article.epub-root math {
+    font-family: "Cambria Math", "STIX Two Math", serif;
+    max-width: 100%;
+    overflow-x: auto;
+  }
+
+  #article.epub-root a.epub-noteref {
+    text-decoration: none;
+    cursor: pointer;
+  }
+}
+
+/* Unlayered Folio safety guardrails — structurally outrank all @layer rules without !important */
+#article.epub-root {
+  position: relative;
+  background: transparent;
+  background-color: transparent;
+  background-image: none;
+  color: var(--ink);
+  font-family: var(--reading-font);
+  font-size: var(--reading-size);
+  max-width: 100%;
+  overflow-x: clip;
+  writing-mode: horizontal-tb;
+}
+
+#article.epub-root * {
+  max-width: 100%;
+  min-width: 0;
+  writing-mode: horizontal-tb;
+}
+
+#article.epub-root pre {
+  max-width: 100%;
+  overflow-x: auto;
+}
+
+#article.epub-root .epub-data-table-wrap table,
+#article.epub-root .epub-data-table-wrap td,
+#article.epub-root .epub-data-table-wrap th,
+#article.epub-root pre code {
+  max-width: none;
+  min-width: auto;
+}
+
+#article.epub-root p:has(ruby) {
+  line-height: max(1.85, var(--leading));
+}
+
+#article.epub-root img.epub-inline-img {
+  display: inline;
+  vertical-align: -0.15em;
+  border-radius: 0;
+  cursor: default;
+  max-height: 2.2em;
+  width: auto;
+  background: transparent;
+  padding: 0;
+}
+
+#article.epub-root figure.epub-generated-cover {
+  margin: 0 auto 28px;
+  padding-bottom: 22px;
+  border-bottom: 1px solid var(--rule);
+  text-align: center;
+}
+
+#article.epub-root figure.epub-generated-cover img {
+  max-height: min(46vh, 420px);
+  max-width: min(68%, 320px);
+  width: auto;
+  height: auto;
+  border-radius: 6px;
+  box-shadow: 0 8px 24px rgb(15 23 42 / 14%);
+}
+
+#article.epub-root svg.epub-svg-graphic {
+  max-width: 100%;
+  height: auto;
+  cursor: zoom-in;
+}
+
+/* Soft contrast backing for transparent black-line technical PNG/SVG diagrams in dark mode
+   (exempt full-bleed covers & pure-image art pages; also preserve backing inside Lightbox!) */
+:root[data-theme="dark"] #article.epub-root:not(.is-pure-image-page) img.epub-diagram-surface:not(.epub-inline-img),
+:root[data-theme="dark"] #article.epub-root:not(.is-pure-image-page) svg.epub-diagram-surface {
+  background: rgb(252 252 253 / 92%);
+  padding: 8px;
+  border-radius: 8px;
+}
+
+:root[data-theme="dark"] #article.epub-root figure.epub-cover img.epub-diagram-surface {
+  background: transparent;
+  padding: 0;
+}
+
+:root[data-theme="dark"] #lightbox-content .epub-diagram-surface {
+  background: #fcfcfd;
+  padding: 12px;
+  border-radius: 8px;
+}
+
+#article.epub-root.is-pure-image-page {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  min-height: min(68vh, 640px);
+}
+
+#article.epub-root.is-pure-image-page img:not(.epub-inline-img) {
+  display: block;
+  margin-inline: auto;
+  max-width: 100%;
+  max-height: min(78vh, 860px);
+  width: auto;
+  height: auto;
+  object-fit: contain;
+}
+
+/* Quiet top book metadata */
+.doc-meta.is-epub {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 6px 10px;
+  padding-bottom: 12px;
+  margin-bottom: 20px;
+  border-bottom: 1px solid var(--rule);
+}
+
+.doc-meta.is-epub .epub-meta-title {
+  color: var(--ink);
+  font-weight: 560;
+}
+
+.doc-meta.is-epub .epub-meta-sep {
+  color: var(--rule-strong);
+  user-select: none;
+}
+
+/* Quiet compatibility notice banner (FXL / vertical degradation) */
+.epub-compat-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 18px;
+  padding: 8px 12px;
+  border: 1px solid var(--rule);
+  border-radius: 8px;
+  background: var(--well);
+  color: var(--muted);
+  font: 12.5px/1.45 var(--sans);
+}
+
+.epub-compat-banner button {
+  flex: 0 0 auto;
+  min-height: 24px;
+  padding: 2px 8px;
+  border-color: transparent;
+  background: transparent;
+  color: var(--subtle);
+  font-size: 13px;
+}
+
+.epub-compat-banner button:hover {
+  color: var(--ink);
+  background: var(--hover);
+}
+
+/* Quiet footer chapter pager */
+.epub-chapter-nav {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+  align-items: center;
+  gap: 12px;
+  margin-top: 48px;
+  padding-top: 18px;
+  border-top: 1px solid var(--rule);
+  font: 13px/1.4 var(--sans);
+}
+
+.epub-nav-btn {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  min-height: 44px;
+  padding: 8px 12px;
+  border: 1px solid var(--rule);
+  border-radius: 9px;
+  background: transparent;
+  color: var(--ink);
+  text-align: start;
+  transition: background .14s ease, border-color .14s ease;
+}
+
+.epub-nav-btn.is-next {
+  text-align: end;
+  align-items: flex-end;
+}
+
+.epub-nav-btn:hover:not(:disabled) {
+  background: var(--well);
+  border-color: var(--rule-strong);
+}
+
+.epub-nav-btn:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+
+.epub-nav-dir {
+  font-size: 11.5px;
+  color: var(--subtle);
+}
+
+.epub-nav-label {
+  max-width: 100%;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-weight: 500;
+  color: var(--ink);
+}
+
+.epub-nav-pos {
+  font-size: 12px;
+  color: var(--subtle);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.epub-chapter-nav,
+.epub-compat-banner {
+  transition: opacity var(--spotlight-duration, 180ms) ease;
+}
+
+:root[data-spotlight-active="true"] .epub-chapter-nav,
+:root[data-spotlight-active="true"] .epub-compat-banner {
+  opacity: var(--spotlight-chrome-dim, 0.45);
+}
+
+:root[data-spotlight-active="true"] .epub-chapter-nav:hover,
+:root[data-spotlight-active="true"] .epub-chapter-nav:focus-within,
+:root[data-spotlight-active="true"] .epub-compat-banner:hover,
+:root[data-spotlight-active="true"] .epub-compat-banner:focus-within {
+  opacity: 1;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .epub-chapter-nav,
+  .epub-compat-banner {
+    transition: none;
+  }
+}
